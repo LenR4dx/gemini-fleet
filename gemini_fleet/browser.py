@@ -8,11 +8,28 @@ prompts and no tab switching or focus stealing occurs during normal API operatio
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import BROWSER_SESSION, PANEL_SYNC_CHANNEL, pool_lock
+
+
+class BrowserSessionDetachedError(RuntimeError):
+    """Raised fail-closed when the pre-approved ``agent-browser`` session daemon is not running."""
+
+
+_CDP_UNREACHABLE_TOKENS = (
+    "ECONNREFUSED",
+    "Connection refused",
+    "Cannot connect",
+    "not connected",
+    "remote debugging",
+    "DevToolsActivePort",
+    "session_detached",
+)
 
 _TRANSIENT_CDP_ERRORS = (
     "Execution context was destroyed",
@@ -20,6 +37,36 @@ _TRANSIENT_CDP_ERRORS = (
     "Cannot find context",
     "Target closed",
 )
+
+
+def assert_session_daemon_alive(session: str = BROWSER_SESSION) -> None:
+    """Fail closed unless the pre-approved ``agent-browser`` session daemon is already alive.
+
+    Prevents ``ab_eval`` / ``ab_tab_list`` / ``watch`` from ever spawning an unsolicited
+    headless browser or triggering repeated Chrome "Allow remote debugging?" dialogs when
+    the session is detached.
+    """
+    uid = os.getuid()
+    candidates = [
+        Path(f"/run/user/{uid}/agent-browser"),
+        Path.home() / ".agent-browser",
+        Path("/tmp"),
+    ]
+    for base in candidates:
+        pid_file = base / f"{session}.pid"
+        sock_file = base / f"{session}.sock"
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, 0)
+                if sock_file.exists():
+                    return
+            except Exception:
+                continue
+    raise BrowserSessionDetachedError(
+        f"agent-browser session {session!r} is not attached (no live daemon/socket); "
+        f"attach ONCE and wait for user approval instead of retrying."
+    )
 
 
 def ab_eval(
@@ -31,6 +78,7 @@ def ab_eval(
     use_stdin: bool = False,
 ) -> Any:
     """Evaluate ``js`` inside the attached ``agent-browser`` session under an exclusive lock."""
+    assert_session_daemon_alive(session)
     last_err: Exception | None = None
     effective_stdin = use_stdin or len(js) > 32768
     cmd = ["agent-browser", "--session", session, "eval"] + (["--stdin"] if effective_stdin else [js])
@@ -73,6 +121,7 @@ def ab_eval(
 
 def ab_tab_list(session: str = BROWSER_SESSION) -> list[dict[str, Any]]:
     """List open tabs inside the already-approved ``agent-browser`` session."""
+    assert_session_daemon_alive(session)
     raw = subprocess.check_output(
         ["agent-browser", "--session", session, "tab", "list", "--json"],
         text=True,
@@ -101,6 +150,7 @@ def ab_tab_select(
     ``keep_live=True``, also runs ``tab keep live`` so Chrome does not throttle timers or
     background fetches while the tab is unfocused.
     """
+    assert_session_daemon_alive(session)
     cmd = ["agent-browser", "--session", session]
     if pin:
         cmd.append("--pin-tab")
@@ -208,8 +258,13 @@ def check_hub_and_sorry_gate(
                             pass
                 if st.get("blocked"):
                     return st
+        except BrowserSessionDetachedError as exc:
+            return {"blocked": "session_detached", "err": str(exc)}
         except Exception as exc:
-            if auto_rebind and not rebound and "tab_gone" in str(exc):
+            msg = str(exc)
+            if any(tok in msg for tok in _CDP_UNREACHABLE_TOKENS):
+                return {"blocked": "cdp_unreachable", "err": msg}
+            if auto_rebind and not rebound and "tab_gone" in msg:
                 rebound = True
                 hub_ref = find_hub_tab_target(session=session)
                 if hub_ref:
@@ -219,7 +274,7 @@ def check_hub_and_sorry_gate(
                     except Exception:
                         pass
             if time.time() >= deadline:
-                return {"blocked": "eval_error", "err": str(exc)}
+                return {"blocked": "eval_error", "err": msg}
         if time.time() >= deadline:
             return {"blocked": "reload_timeout"}
         time.sleep(1.5)

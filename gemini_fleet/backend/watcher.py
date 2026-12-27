@@ -744,15 +744,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
             ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "gate": gate}
             print(json.dumps(ev, indent=2), flush=True)
             _append_event(events_jsonl, ev)
-            if _is_hard_bot_gate_state(gate) or not daemon_mode:
-                print(
-                    f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=hub_gate gate={json.dumps(gate)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return
-            time.sleep(30.0)
-            continue
+            # Fail closed & exit immediately on ANY unreachable/detached/blocked Chrome state so
+            # we NEVER loop poking Chrome or popping up repeated "Allow remote debugging?" dialogs.
+            print(
+                f"BACKEND_HALTED_HUB_BLOCKED project={project or '*'} cycle={cycle} phase=hub_gate gate={json.dumps(gate)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
         try:
             if dispatch_dir:
                 drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort, project=project)
@@ -778,7 +777,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             enriched = classify_and_update_state(raw, zombie_mins=args.zombie_mins, zero_step_zombie_mins=args.zero_step_zombie_mins) if raw else []
         except Exception as exc:
             msg = str(exc)
-            if _is_bot_gate_exception(exc):
+            if _is_bot_gate_exception(exc) or "not attached" in msg or "cdp_unreachable" in msg or "ECONNREFUSED" in msg:
                 ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "error": msg}
                 print(json.dumps(ev, indent=2), flush=True)
                 print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} reason={msg}", file=sys.stderr, flush=True)
