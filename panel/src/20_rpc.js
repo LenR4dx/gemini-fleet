@@ -362,7 +362,11 @@
     }
 
     sess.respId = respId;
-    if (promptHead) sess.promptHead = promptHead;
+    if (sameResp) {
+      if (promptHead) sess.promptHead = promptHead;
+    } else {
+      sess.promptHead = promptHead;
+    }
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
@@ -376,7 +380,7 @@
     sess.err = null;
     sess.kind = kind;
     const curTurn = makeTurnHistoryEntry(sess);
-    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : []);
+    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : [], { authoritative: true });
   }
 
   async function fetchSessionFullHistory(key, maxTurns = 20) {
@@ -434,7 +438,7 @@
         });
       }
       if (incoming.length) {
-        s.history = mergeWorkerHistory(s.history, incoming);
+        s.history = mergeWorkerHistory(s.history, incoming, { authoritative: true });
         persistState();
         if (state.drawerKey === key) renderModals();
       }

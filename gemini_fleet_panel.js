@@ -348,12 +348,13 @@
     };
   }
 
-  function mergeWorkerHistory(existing, incoming) {
+  function mergeWorkerHistory(existing, incoming, opts = null) {
+    const authoritative = Boolean(opts && opts.authoritative);
     const byTurn = new Map();
     const byActId = new Map();
     const actFp = new Map();
 
-    const ingest = (arr) => {
+    const ingest = (arr, isAuth = false) => {
       if (!Array.isArray(arr)) return;
       for (const item of arr) {
         if (!item || typeof item !== 'object') continue;
@@ -378,6 +379,25 @@
               respFull: String(item.respFull || '').slice(-MAX_HISTORY_RESP_CHARS),
               zipNames: Array.isArray(item.zipNames) ? item.zipNames.slice(0, 6).map(String) : [],
             });
+          } else if (isAuth) {
+            // Authoritative snapshot (direct hNvQHb RPC or backend state): replace stale/polluted per-turn fields cleanly.
+            const incTs = Number(item.ts || 0);
+            if (incTs > 0 && (cur.ts <= 0 || incTs < cur.ts)) cur.ts = incTs;
+            const incUpd = Number(item.updatedTs || incTs);
+            if (incUpd >= cur.updatedTs) cur.updatedTs = incUpd;
+            if (item.kind && item.kind !== 'UNKNOWN') cur.kind = String(item.kind);
+            if (item.promptHead !== undefined && item.promptHead !== null) {
+              const ph = String(item.promptHead).slice(0, 200);
+              if (ph || !cur.promptHead) cur.promptHead = ph;
+            }
+            cur.steps = steps;
+            cur.stepCount = Math.max(Number(item.stepCount || 0), steps.length);
+            cur.lastStep = String(item.lastStep || (steps.length ? steps[steps.length - 1].title : '')).slice(0, 160);
+            cur.respFull = String(item.respFull || '').slice(-MAX_HISTORY_RESP_CHARS);
+            cur.respTail = String(item.respTail || '').slice(0, 500);
+            if (Array.isArray(item.zipNames)) {
+              cur.zipNames = item.zipNames.slice(0, 6).map(String);
+            }
           } else {
             const incTs = Number(item.ts || 0);
             if (incTs > 0 && (cur.ts <= 0 || incTs < cur.ts)) cur.ts = incTs;
@@ -420,8 +440,8 @@
       }
     };
 
-    ingest(existing);
-    ingest(incoming);
+    ingest(existing, false);
+    ingest(incoming, authoritative);
 
     const combined = [...byTurn.values(), ...byActId.values()];
     combined.sort((a, b) => {
@@ -1203,7 +1223,11 @@
     }
 
     sess.respId = respId;
-    if (promptHead) sess.promptHead = promptHead;
+    if (sameResp) {
+      if (promptHead) sess.promptHead = promptHead;
+    } else {
+      sess.promptHead = promptHead;
+    }
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
@@ -1217,7 +1241,7 @@
     sess.err = null;
     sess.kind = kind;
     const curTurn = makeTurnHistoryEntry(sess);
-    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : []);
+    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : [], { authoritative: true });
   }
 
   async function fetchSessionFullHistory(key, maxTurns = 20) {
@@ -1275,7 +1299,7 @@
         });
       }
       if (incoming.length) {
-        s.history = mergeWorkerHistory(s.history, incoming);
+        s.history = mergeWorkerHistory(s.history, incoming, { authoritative: true });
         persistState();
         if (state.drawerKey === key) renderModals();
       }
@@ -3427,38 +3451,53 @@
                 ? 'DONE+DL'
                 : (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
               if (it.respId) s.respId = String(it.respId);
-              if (it.promptHead) s.promptHead = String(it.promptHead).slice(0, 200);
-              if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
-              if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
-              if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
-              if (Array.isArray(it.steps) && (it.steps.length > 0 || !sameResp)) {
-                s.steps = it.steps;
-              } else if (!sameResp) {
-                s.steps = (s.lastStep && s.stepCount > 0) ? [{ idx: s.stepCount, title: s.lastStep }] : [];
-              } else if (s.lastStep && s.stepCount > 0) {
-                const cur = Array.isArray(s.steps) ? s.steps.slice() : [];
-                const lastRec = cur.length > 0 ? cur[cur.length - 1] : null;
-                if (!lastRec || Number(lastRec.idx || 0) < s.stepCount || lastRec.title !== s.lastStep) {
-                  const existingIdx = cur.findIndex((st) => Number(st.idx) === s.stepCount);
-                  if (existingIdx >= 0) cur[existingIdx] = { idx: s.stepCount, title: s.lastStep };
-                  else cur.push({ idx: s.stepCount, title: s.lastStep });
-                  s.steps = cur;
+              if (!sameResp) {
+                s.promptHead = it.promptHead ? String(it.promptHead).slice(0, 200) : '';
+                s.lastStep = typeof it.lastStep === 'string' ? it.lastStep : '';
+                s.respTail = typeof it.respTail === 'string' ? it.respTail : '';
+                s.respFull = typeof it.respFull === 'string' ? it.respFull : '';
+                s.stepCount = typeof it.stepCount === 'number' ? it.stepCount : 0;
+                s.steps = Array.isArray(it.steps) ? it.steps : [];
+                s.dlUrls = Array.isArray(it.dlUrls) ? it.dlUrls : [];
+                s.zipNames = Array.isArray(it.zipNames) ? it.zipNames : [];
+                s.firstSeenTs = Number(it.firstSeenTs || it.lastChangeTs || nowSec);
+                s.tsSec = it.tsSec || null;
+              } else {
+                if (it.promptHead) s.promptHead = String(it.promptHead).slice(0, 200);
+                if (typeof it.stepCount === 'number' && it.stepCount > 0) s.stepCount = it.stepCount;
+                if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
+                if (Array.isArray(it.steps) && it.steps.length > 0) {
+                  s.steps = it.steps;
+                } else if (s.lastStep && s.stepCount > 0) {
+                  const cur = Array.isArray(s.steps) ? s.steps.slice() : [];
+                  const lastRec = cur.length > 0 ? cur[cur.length - 1] : null;
+                  if (!lastRec || Number(lastRec.idx || 0) < s.stepCount || lastRec.title !== s.lastStep) {
+                    const existingIdx = cur.findIndex((st) => Number(st.idx) === s.stepCount);
+                    if (existingIdx >= 0) cur[existingIdx] = { idx: s.stepCount, title: s.lastStep };
+                    else cur.push({ idx: s.stepCount, title: s.lastStep });
+                    s.steps = cur;
+                  }
+                }
+                if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
+                if (typeof it.respFull === 'string' && it.respFull) s.respFull = it.respFull;
+                if (Array.isArray(it.dlUrls) && (it.dlUrls.length > 0 || isAcked)) {
+                  s.dlUrls = it.dlUrls;
+                }
+                if (Array.isArray(it.zipNames) && (it.zipNames.length > 0 || isAcked)) {
+                  s.zipNames = it.zipNames;
                 }
               }
-              if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
-              if (typeof it.respFull === 'string' && (it.respFull || !sameResp)) s.respFull = it.respFull;
-              if (Array.isArray(it.dlUrls) && (it.dlUrls.length > 0 || !sameResp || isAcked)) {
-                s.dlUrls = it.dlUrls;
-              }
-              if (Array.isArray(it.zipNames) && (it.zipNames.length > 0 || !sameResp || isAcked)) {
-                s.zipNames = it.zipNames;
-              }
+              if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
               s.lastPollTs = nowSec;
               const curSnap = makeTurnHistoryEntry(s);
+              const incomingHist = Array.isArray(it.history) ? it.history : [];
               s.history = mergeWorkerHistory(
-                mergeWorkerHistory(s.history, Array.isArray(it.history) ? it.history : []),
-                curSnap ? [curSnap] : []
+                incomingHist.length
+                  ? mergeWorkerHistory(s.history, incomingHist, { authoritative: true })
+                  : s.history,
+                curSnap ? [curSnap] : [],
+                { authoritative: Boolean(opts?.liveUpdate) }
               );
             } else if (Array.isArray(it.history) && it.history.length) {
               s.history = mergeWorkerHistory(s.history, it.history);

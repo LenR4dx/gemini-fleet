@@ -349,12 +349,31 @@ def _mark_worker_live(
     req_id: str | None,
     step_text: str,
     history_event: dict[str, Any] | None = None,
+    prompt_head: str | None = None,
 ) -> None:
+    now_i = int(time.time())
     for r in enriched:
         if r["name"] == name:
+            # Archive the outgoing turn BEFORE resetting per-turn fields so Turn 1 logs never leak into Turn 2!
+            r["history"] = archive_turn_into_history(r)
+            prev_rid = r.get("respId")
+            new_turn = bool((req_id and str(req_id) != str(prev_rid or "")) or prompt_head is not None)
+            if new_turn:
+                r["respId"] = str(req_id) if req_id else None
+                r["candState"] = [1]
+                r["stepCount"] = 0
+                r["steps"] = []
+                r["respTail"] = ""
+                r["respFull"] = ""
+                r["dlUrls"] = []
+                r["zipNames"] = []
+                r["promptHead"] = str(prompt_head or "")[:200]
+                r["firstSeenTs"] = now_i
+                r["lastChangeTs"] = now_i
+                r["tsSec"] = now_i
+            elif req_id:
+                r["respId"] = str(req_id)
             r["kind"] = "LIVE"
-            if req_id:
-                r["respId"] = req_id
             r["lastStep"] = step_text
             if isinstance(history_event, dict):
                 r["history"] = merge_worker_history(r.get("history"), [history_event])
@@ -466,9 +485,10 @@ def _handle_vm_health_and_janitors(
                 _mark_worker_live(
                     enriched,
                     jr["name"],
-                    (jr.get("send") or {}).get("reqId"),
+                    (jr.get("verify") or {}).get("reqId") or (jr.get("send") or {}).get("reqId"),
                     "Running allowlist disk janitor…",
                     jr.get("historyEvent"),
+                    prompt_head="Shared-VM allowlist disk janitor",
                 )
             elif "1095" in str((jr.get("send") or {}).get("errSnippet") or ""):
                 acct_backoff_until[ja] = time.time() + 45.0
@@ -813,9 +833,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     _mark_worker_live(
                         enriched,
                         ap["name"],
-                        (ap.get("send") or {}).get("reqId"),
+                        (ap.get("verify") or {}).get("reqId") or (ap.get("send") or {}).get("reqId"),
                         "Approved — running…",
                         ap.get("historyEvent"),
+                        prompt_head=str(ap.get("actionQuery") or "Allow"),
                     )
                 elif "1095" in str((ap.get("send") or {}).get("errSnippet") or ""):
                     acct_backoff_until[int(ap.get("acct", -1))] = time.time() + 30.0
@@ -943,9 +964,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     _mark_worker_live(
                         enriched,
                         rs["name"],
-                        (rs.get("send") or {}).get("reqId"),
+                        (rs.get("verify") or {}).get("reqId") or (rs.get("send") or {}).get("reqId"),
                         step_msg,
                         rs.get("historyEvent"),
+                        prompt_head=str((rs.get("historyEvent") or {}).get("detail") or "Resume"),
                     )
                 elif not rs.get("skipped_1095") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
                     hit_1095_accts.add(ra)
@@ -1063,9 +1085,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                                 _mark_worker_live(
                                     enriched,
                                     rz["name"],
-                                    (rz.get("send") or {}).get("reqId"),
+                                    (rz.get("verify") or {}).get("reqId") or (rz.get("send") or {}).get("reqId"),
                                     "Recovered from zombie — running…",
                                     rz.get("historyEvent"),
+                                    prompt_head=str((rz.get("historyEvent") or {}).get("detail") or "Resume / Try again"),
                                 )
                         print(f"BACKEND_ZOMBIE_RESUMED project={project or '*'} cycle={cycle} count={len(resumed_z_log)} pending={len(eligible_z)-len(batch_z)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
                         if any(x.get("blocked") for x in resumed_z_log):

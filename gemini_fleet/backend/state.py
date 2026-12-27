@@ -643,23 +643,32 @@ def push_state_to_panel(
         zip_names = list(r.get("zipNames") or [])[:6]
         if not zip_names and same_persisted_resp and persisted.get("zipNames"):
             zip_names = list(persisted.get("zipNames") or [])[:6]
+        cand_state = r.get("candState") if r.get("candState") is not None else (persisted.get("candState") if same_persisted_resp else None)
+        prompt_head = r.get("promptHead") if r.get("promptHead") is not None else (persisted.get("promptHead") if same_persisted_resp else "")
+        step_count = int(r["stepCount"]) if r.get("stepCount") is not None else (int(persisted.get("stepCount") or 0) if same_persisted_resp else 0)
+        last_step = r.get("lastStep") if r.get("lastStep") is not None else (persisted.get("lastStep") if same_persisted_resp else "")
+        steps_list = list(r["steps"]) if isinstance(r.get("steps"), list) else (list(persisted.get("steps") or []) if same_persisted_resp else [])
+        resp_tail = r.get("respTail") if r.get("respTail") is not None else (persisted.get("respTail") if same_persisted_resp else "")
+        resp_full = r.get("respFull") if r.get("respFull") is not None else (persisted.get("respFull") if same_persisted_resp else "")
         payload.append({
             "acct": acct,
             "convId": str(cid),
             "name": name,
             "project": row_proj,
             "kind": str(raw_kind) if raw_kind else "UNKNOWN",
-            "candState": r.get("candState") if r.get("candState") is not None else persisted.get("candState"),
+            "candState": cand_state,
             "respId": eff_resp_id,
-            "promptHead": str(r.get("promptHead") or persisted.get("promptHead") or "")[:200],
-            "stepCount": int(r["stepCount"]) if r.get("stepCount") is not None else int(persisted.get("stepCount") or 0),
-            "lastStep": str(r.get("lastStep") or persisted.get("lastStep") or "")[:120],
-            "steps": list(r["steps"]) if isinstance(r.get("steps"), list) else list(persisted.get("steps") or []),
-            "respTail": str(r.get("respTail") or persisted.get("respTail") or "")[:240],
-            "respFull": str(r.get("respFull") or persisted.get("respFull") or "")[-10000:],
+            "promptHead": str(prompt_head or "")[:200],
+            "stepCount": step_count,
+            "lastStep": str(last_step or "")[:120],
+            "steps": steps_list,
+            "respTail": str(resp_tail or "")[:240],
+            "respFull": str(resp_full or "")[-10000:],
             "dlUrls": dl_urls,
             "zipNames": zip_names,
-            "lastChangeTs": r.get("lastChangeTs") or persisted.get("lastChangeTs"),
+            "tsSec": r.get("tsSec") if r.get("tsSec") is not None else (persisted.get("tsSec") if same_persisted_resp else None),
+            "firstSeenTs": r.get("firstSeenTs") if r.get("firstSeenTs") is not None else (persisted.get("firstSeenTs") if same_persisted_resp else None),
+            "lastChangeTs": r.get("lastChangeTs") or (persisted.get("lastChangeTs") if same_persisted_resp else None),
             "ackedRespId": ack_rid,
             "history": merged_history,
         })

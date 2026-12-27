@@ -205,6 +205,55 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         r = subprocess.run([node, "--check", str(REPO_ROOT / "gemini_fleet_panel.js")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, msg=r.stderr)
 
+    def test_panel_history_does_not_leak_turn1_into_turn2_and_heals_authoritative(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # Execute real panel mergeWorkerHistory + seedSessions transition logic in Node
+        state_js = (REPO_ROOT / "panel" / "src" / "10_state.js").read_text(encoding="utf-8")
+        boot_js = (REPO_ROOT / "panel" / "src" / "70_bootstrap.js").read_text(encoding="utf-8")
+        self.assertIn("authoritative", state_js)
+        self.assertIn("authoritative: true", boot_js)
+        # Ensure seedSessions clears respTail/promptHead/lastStep/steps on !sameResp
+        self.assertIn("!sameResp", boot_js)
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const m1 = src.indexOf('const MAX_HISTORY_ITEMS');
+const m2 = src.indexOf('function persistState()');
+const chunk = src.slice(m1, m2);
+const fn = new Function(chunk + '\nreturn { mergeWorkerHistory, makeTurnHistoryEntry };');
+const { mergeWorkerHistory } = fn();
+// Simulate polluted Turn 2 (63 steps from Turn 1) healed by authoritative Turn 2 (6 steps)
+const polluted = [
+  { id: 'turn:r1', type: 'turn', ts: 1000, updatedTs: 1050, respId: 'r1', kind: 'DONE_WAIT',
+    promptHead: 'Turn 1', stepCount: 63, lastStep: 'Step 63',
+    steps: Array.from({ length: 63 }, (_, i) => ({ idx: i + 1, title: 'T1 step ' + (i + 1) })),
+    respTail: 'Turn 1 tail', respFull: 'Turn 1 full' },
+  { id: 'turn:r2', type: 'turn', ts: 1100, updatedTs: 1110, respId: 'r2', kind: 'WORKING',
+    promptHead: 'Turn 2', stepCount: 63, lastStep: 'Step 63',
+    steps: Array.from({ length: 63 }, (_, i) => ({ idx: i + 1, title: 'T1 step ' + (i + 1) })),
+    respTail: 'Turn 1 tail', respFull: 'Turn 1 full' },
+];
+const authTurn2 = [{
+  id: 'turn:r2', type: 'turn', ts: 1100, updatedTs: 1150, respId: 'r2', kind: 'WORKING',
+  promptHead: 'Export/attach deliverable archive', stepCount: 2, lastStep: 'T2 step 2',
+  steps: [{ idx: 1, title: 'T2 step 1' }, { idx: 2, title: 'T2 step 2' }],
+  respTail: '', respFull: '',
+}];
+const healed = mergeWorkerHistory(polluted, authTurn2, { authoritative: true });
+const t1 = healed.find(x => x.respId === 'r1');
+const t2 = healed.find(x => x.respId === 'r2');
+if (!t1 || !t2) throw new Error('missing turns');
+if (t1.steps.length !== 63) throw new Error('t1 steps altered: ' + t1.steps.length);
+if (t2.steps.length !== 2 || t2.stepCount !== 2) throw new Error('t2 not healed: ' + JSON.stringify(t2));
+if (t2.respTail !== '' || t2.respFull !== '') throw new Error('t2 tail/full not cleared: ' + JSON.stringify(t2));
+console.log('OK_HEALED');
+"""
+        r = subprocess.run([node, "-e", script, str(REPO_ROOT / "panel" / "src" / "10_state.js")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, msg=f"Node test failed:\n{r.stdout}\n{r.stderr}")
+        self.assertIn("OK_HEALED", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

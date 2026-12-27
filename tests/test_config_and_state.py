@@ -511,6 +511,65 @@ class ConfigAndStateTests(unittest.TestCase):
                 self.assertEqual(acts[0]["action"], "manual_resume")
                 self.assertEqual(acts[0]["actor"], "user")
 
+    def test_mark_worker_live_resets_per_turn_fields_and_does_not_duplicate_turn1_into_turn2(self) -> None:
+        from gemini_fleet.backend import watcher as gf_watch
+
+        t1_steps = [{"idx": 1, "title": "Clone repo"}, {"idx": 2, "title": "Run tests"}]
+        enriched = [{
+            "name": "u3_2",
+            "acct": 3,
+            "convId": "a7df",
+            "project": "zed",
+            "kind": "DONE_WAIT",
+            "respId": "r_turn1",
+            "promptHead": "# Project: zed\nInitial task",
+            "candState": [2],
+            "stepCount": 2,
+            "lastStep": "Run tests",
+            "steps": list(t1_steps),
+            "respTail": "Are you sure you want to proceed with this action?",
+            "respFull": "Turn 1 full output body",
+            "dlUrls": ["https://contribution.usercontent.google.com/download?x=1"],
+            "zipNames": ["old.zip"],
+            "tsSec": 1000,
+            "firstSeenTs": 1000,
+            "lastChangeTs": 1050,
+            "history": [],
+        }]
+        ev = {
+            "id": "act:1100:auto_resume:abc",
+            "type": "action",
+            "ts": 1100,
+            "action": "auto_resume",
+            "actor": "watcher",
+            "summary": "Auto-resumed",
+        }
+        gf_watch._mark_worker_live(
+            enriched,
+            "u3_2",
+            "r_turn2",
+            "Resumed — running…",
+            ev,
+            prompt_head="Resume — Continue right from your persisted workspace",
+        )
+        row = enriched[0]
+        self.assertEqual(row["respId"], "r_turn2")
+        self.assertEqual(row["kind"], "LIVE")
+        self.assertEqual(row["steps"], [])
+        self.assertEqual(row["stepCount"], 0)
+        self.assertEqual(row["respTail"], "")
+        self.assertEqual(row["respFull"], "")
+        self.assertEqual(row["dlUrls"], [])
+        self.assertEqual(row["zipNames"], [])
+        self.assertEqual(row["candState"], [1])
+        self.assertIn("Resume", row["promptHead"])
+        # Turn 1 must remain preserved intact in history without leaking into Turn 2
+        turns = [h for h in row["history"] if h.get("type") == "turn"]
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["respId"], "r_turn1")
+        self.assertEqual(len(turns[0]["steps"]), 2)
+        self.assertEqual(turns[0]["respFull"], "Turn 1 full output body")
+
 
 if __name__ == "__main__":
     unittest.main()
