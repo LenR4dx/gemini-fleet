@@ -21,6 +21,41 @@ class BrowserSessionDetachedError(RuntimeError):
     """Raised fail-closed when the pre-approved ``agent-browser`` session daemon is not running."""
 
 
+class BrowserWrongOriginError(RuntimeError):
+    """Raised fail-closed when the session target is not on ``https://gemini.google.com``."""
+
+
+_GEMINI_ORIGIN = "https://gemini.google.com"
+
+
+def _session_runtime_dirs() -> list[Path]:
+    uid = os.getuid()
+    return [
+        Path(f"/run/user/{uid}/agent-browser"),
+        Path.home() / ".agent-browser",
+        Path("/tmp"),
+    ]
+
+
+def _is_gemini_url(url: str) -> bool:
+    u = str(url or "").strip()
+    return u.startswith(_GEMINI_ORIGIN) and "/sorry" not in u
+
+
+def read_session_target(session: str = BROWSER_SESSION) -> dict[str, Any] | None:
+    """Read ``<session>.target`` written by ``agent-browser`` without making any CDP call."""
+    for base in _session_runtime_dirs():
+        target_file = base / f"{session}.target"
+        if target_file.exists():
+            try:
+                data = json.loads(target_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return None
+
+
 _CDP_UNREACHABLE_TOKENS = (
     "ECONNREFUSED",
     "Connection refused",
@@ -46,13 +81,7 @@ def assert_session_daemon_alive(session: str = BROWSER_SESSION) -> None:
     headless browser or triggering repeated Chrome "Allow remote debugging?" dialogs when
     the session is detached.
     """
-    uid = os.getuid()
-    candidates = [
-        Path(f"/run/user/{uid}/agent-browser"),
-        Path.home() / ".agent-browser",
-        Path("/tmp"),
-    ]
-    for base in candidates:
+    for base in _session_runtime_dirs():
         pid_file = base / f"{session}.pid"
         sock_file = base / f"{session}.sock"
         if pid_file.exists():
@@ -69,6 +98,55 @@ def assert_session_daemon_alive(session: str = BROWSER_SESSION) -> None:
     )
 
 
+def ensure_gemini_tab(
+    session: str = BROWSER_SESSION,
+    *,
+    open_if_missing: bool = False,
+    pin: bool = True,
+) -> str:
+    """Ensure ``session`` is bound to a ``https://gemini.google.com`` tab before any ``eval``.
+
+    Evaluating JavaScript against an unrelated/throttled tab (e.g., GitHub or ``chrome://``)
+    can permanently wedge ``agent-browser``'s single-threaded daemon. Checking ``<session>.target``
+    first costs zero CDP RPCs when already pinned to Gemini, and otherwise switches/pins via
+    ``tab list --json`` before any ``Runtime.evaluate`` is issued.
+    """
+    assert_session_daemon_alive(session)
+    tgt = read_session_target(session)
+    if tgt and _is_gemini_url(str(tgt.get("url") or "")):
+        tid = str(tgt.get("targetId") or tgt.get("tabId") or tgt.get("id") or "").strip()
+        if tid and (not pin or bool(tgt.get("pinned"))):
+            return tid
+        if tid:
+            ab_tab_pin(tid, session=session)
+            return tid
+
+    hub_ref = find_hub_tab_target(session=session)
+    if hub_ref:
+        ab_tab_select(hub_ref, session=session, pin=pin, keep_live=pin)
+        return hub_ref
+
+    if open_if_missing:
+        with pool_lock():
+            subprocess.check_call(
+                ["agent-browser", "--session", session, "tab", "new", f"{_GEMINI_ORIGIN}/u/0/app"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+            )
+        time.sleep(2.0)
+        hub_ref = find_hub_tab_target(session=session)
+        if hub_ref:
+            ab_tab_select(hub_ref, session=session, pin=pin, keep_live=pin)
+            return hub_ref
+
+    cur_url = str((tgt or {}).get("url") or "<unknown>")
+    raise BrowserWrongOriginError(
+        f"agent-browser session {session!r} is on non-Gemini tab {cur_url!r} and no Gemini tab was found; "
+        f"refusing to run eval on a non-Gemini tab."
+    )
+
+
 def ab_eval(
     js: str,
     *,
@@ -76,9 +154,16 @@ def ab_eval(
     timeout: int = 45,
     retries: int = 2,
     use_stdin: bool = False,
+    allow_non_gemini: bool = False,
 ) -> Any:
     """Evaluate ``js`` inside the attached ``agent-browser`` session under an exclusive lock."""
     assert_session_daemon_alive(session)
+    if not allow_non_gemini:
+        tgt = read_session_target(session)
+        if tgt:
+            cur_url = str(tgt.get("url") or "").strip()
+            if cur_url and not cur_url.startswith(_GEMINI_ORIGIN):
+                ensure_gemini_tab(session=session, open_if_missing=False, pin=True)
     last_err: Exception | None = None
     effective_stdin = use_stdin or len(js) > 32768
     cmd = ["agent-browser", "--session", session, "eval"] + (["--stdin"] if effective_stdin else [js])
@@ -126,7 +211,7 @@ def ab_tab_list(session: str = BROWSER_SESSION) -> list[dict[str, Any]]:
         ["agent-browser", "--session", session, "tab", "list", "--json"],
         text=True,
         stderr=subprocess.STDOUT,
-        timeout=20,
+        timeout=35,
     ).strip()
     data = json.loads(raw)
     if isinstance(data, dict) and isinstance(data.get("tabs"), list):
@@ -187,22 +272,22 @@ def find_hub_tab_target(session: str = BROWSER_SESSION) -> str | None:
     best: tuple[int, str] | None = None
     for t in tabs:
         url = str(t.get("url") or "")
-        if not url.startswith("https://gemini.google.com"):
+        if not _is_gemini_url(url):
             continue
-        ref = str(t.get("targetId") or t.get("tabId") or "").strip()
+        ref = str(t.get("targetId") or t.get("tabId") or t.get("id") or "").strip()
         if not ref:
             continue
         title = str(t.get("title") or "")
         keep = str(t.get("keep") or "")
         if "Gemini Fleet Control Panel" in title:
-            rank = 3
+            rank = 4
         elif keep == "live":
-            rank = 2
+            rank = 3
         elif url.rstrip("/") in ("https://gemini.google.com/u/0/app", "https://gemini.google.com/app"):
-            rank = 1
+            rank = 2
         else:
-            rank = 0
-        if rank > 0 and (best is None or rank > best[0]):
+            rank = 1
+        if best is None or rank > best[0]:
             best = (rank, ref)
     return best[1] if best is not None else None
 
@@ -260,6 +345,8 @@ def check_hub_and_sorry_gate(
                     return st
         except BrowserSessionDetachedError as exc:
             return {"blocked": "session_detached", "err": str(exc)}
+        except BrowserWrongOriginError as exc:
+            return {"blocked": "wrong_origin", "err": str(exc)}
         except Exception as exc:
             msg = str(exc)
             if any(tok in msg for tok in _CDP_UNREACHABLE_TOKENS):

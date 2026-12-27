@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import re
 import subprocess
@@ -10,7 +11,17 @@ import sys
 import time
 from typing import Any
 
-from ..browser import ab_eval, ab_tab_list, ab_tab_pin, ab_tab_select
+from ..browser import (
+    BrowserSessionDetachedError,
+    BrowserWrongOriginError,
+    ab_eval,
+    ab_tab_list,
+    ab_tab_pin,
+    ab_tab_select,
+    assert_session_daemon_alive,
+    ensure_gemini_tab,
+    read_session_target,
+)
 from ..config import (
     BROWSER_SESSION,
     PANEL_BUNDLE_FILE,
@@ -19,6 +30,7 @@ from ..config import (
     RESOURCES_STATE_FILE,
     ROSTER_FILE,
     SESSIONS_FILE,
+    STATE_DIR,
     STATE_FILE,
     read_json,
 )
@@ -185,6 +197,14 @@ def cmd_inject(args: argparse.Namespace) -> int:
             return 2
         ab_tab_pin(matched_sel, args.session)
         time.sleep(0.5)
+    else:
+        # Always bind & stickily pin a https://gemini.google.com tab BEFORE running any eval
+        # so attaching while an unrelated/throttled tab is active never wedges agent-browser.
+        try:
+            ensure_gemini_tab(args.session, open_if_missing=True, pin=True)
+        except (BrowserSessionDetachedError, BrowserWrongOriginError) as exc:
+            print(f"Refusing to inject: {exc}", file=sys.stderr)
+            return 2
 
     try:
         chk = ab_eval(
@@ -280,19 +300,52 @@ def cmd_seed(args: argparse.Namespace) -> int:
 
 
 def cmd_sync_resources(args: argparse.Namespace) -> int:
-    resources = collect_seed_resources(force_refresh=args.refresh)
-    if not resources:
-        print(json.dumps({"ok": False, "error": "no resources snapshot available"}))
-        return 1
-    js = (
-        f"(() => {{ const res = {json.dumps(resources)}; "
-        f"try {{ const ch = new BroadcastChannel({json.dumps(PANEL_SYNC_CHANNEL)}); "
-        "ch.postMessage({ type: 'RESOURCES_UPDATE', resources: res }); ch.close(); } catch (_) {} "
-        "return JSON.stringify(window.__ZED_FLEET_PANEL__?.updateResources?.(res) || { ok: true, broadcastOnly: true }); })()"
-    )
-    res = ab_eval(js, session=args.session, use_stdin=True, timeout=30, retries=0)
-    print(json.dumps(res, indent=2))
-    return 0
+    # Single-instance non-blocking guard: prevent 15s background reaper ticks from
+    # piling up concurrent sync-resources processes behind the agent-browser socket.
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / "sync_resources.lock"
+    lock_fd = lock_path.open("a+")
+    try:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"ok": False, "skipped": "sync_already_in_flight"}))
+            return 0
+
+        resources = collect_seed_resources(force_refresh=args.refresh)
+        if not resources:
+            print(json.dumps({"ok": False, "error": "no resources snapshot available"}))
+            return 1
+
+        # Fail fast without touching CDP when browser session is detached or bound to
+        # an unrelated non-Gemini tab (which could block Runtime.evaluate).
+        try:
+            assert_session_daemon_alive(args.session)
+        except BrowserSessionDetachedError as exc:
+            print(json.dumps({"ok": False, "skipped": "session_detached", "detail": str(exc)}))
+            return 0
+        tgt = read_session_target(args.session)
+        if tgt:
+            cur_url = str(tgt.get("url") or "").strip()
+            if cur_url and not cur_url.startswith("https://gemini.google.com"):
+                print(json.dumps({"ok": False, "skipped": "non_gemini_target", "url": cur_url}))
+                return 0
+
+        js = (
+            f"(() => {{ const res = {json.dumps(resources)}; "
+            f"try {{ const ch = new BroadcastChannel({json.dumps(PANEL_SYNC_CHANNEL)}); "
+            "ch.postMessage({ type: 'RESOURCES_UPDATE', resources: res }); ch.close(); } catch (_) {} "
+            "return JSON.stringify(window.__ZED_FLEET_PANEL__?.updateResources?.(res) || { ok: true, broadcastOnly: true }); })()"
+        )
+        res = ab_eval(js, session=args.session, use_stdin=True, timeout=12, retries=0)
+        print(json.dumps(res, indent=2))
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fd.close()
 
 
 def cmd_eject(args: argparse.Namespace) -> int:
