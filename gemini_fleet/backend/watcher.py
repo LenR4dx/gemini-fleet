@@ -36,6 +36,7 @@ from .dispatch import (
     DEFAULT_CONTINUE_PROMPT,
     backend_approve_batch,
     backend_prompt_batch,
+    backend_wipe_account_vm,
     build_account_janitor_prompt,
     build_missing_download_card_prompt,
     detect_missing_download_card_zip,
@@ -46,17 +47,20 @@ from .dispatch import (
 from .rpc import backend_abort, backend_download, backend_release_workers, backend_scan
 from .state import (
     archive_turn_into_history,
+    compact_account_slots,
     load_sessions_raw,
     load_state,
     load_tracked_conversations,
     make_turn_history_entry,
     merge_worker_history,
+    prune_orphan_state,
     push_hydrated_state_to_panel,
     push_state_to_panel,
     record_conv_action,
     save_sessions_raw,
     save_state,
 )
+from ..resources.profiles import prune_stale_active_workers
 
 APPROVAL_TAIL_RE = re.compile(
     r"are\s+you\s+sure\s+you\s+want\s+to\s+proceed\s+with\s+this\s+action\?"
@@ -701,6 +705,117 @@ def _handle_exhausted_failover(
     return (outcomes, reaped_names)
 
 
+WIPE_DONE_RE = re.compile(
+    r"the\s+workspace\s+is\s+empty|workspace\s+is\s+(?:now\s+)?(?:empty|clean|spotless|wiped)"
+    r"|/working_dir.*(?:0\s+/working_dir|total\s+0\b)",
+    re.I | re.S,
+)
+EPHEMERAL_WIPE_MAX_AGE_SECS = 600
+
+
+def is_ephemeral_wipe_reapable(r: dict[str, Any], *, max_age_secs: int = EPHEMERAL_WIPE_MAX_AGE_SECS) -> bool:
+    """Return True when an ``ephemeralWipe`` conversation finished cleaning or timed out/wedged."""
+    kind = str(r.get("kind") or "")
+    if kind in ("DONE_EMPTY", "GAVE_UP"):
+        return True
+    txt = str(r.get("respFull") or r.get("respTail") or "")
+    if r.get("candState") == [2] and WIPE_DONE_RE.search(txt):
+        return True
+    age = int(r.get("ageSecs") or 0)
+    if age >= max_age_secs and kind in ("DONE_WAIT", "DONE_RESUME", "DONE_ACKED", "ZOMBIE", "UNKNOWN"):
+        return True
+    return False
+
+
+def backend_cleanup_sessions(
+    *,
+    project: str | None = None,
+    wipe_empty: bool = False,
+    idle_secs: int | None = None,
+    include_done_wait: bool = False,
+    compact_slots: bool = True,
+    prune_state: bool = True,
+    sync_panel: bool = True,
+    model: str = "gemini-3-pro",
+    effort: str = "high",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Clean up finished/idle/stale Web UI sessions for ``project``, compact slots to <=15/acct & prune caches.
+
+    Strictly project-scoped for remote session deletion (never touches foreign projects unless ``force=True``).
+    Slot compaction and state pruning never modify active sessions or unexpired launch leases.
+    """
+    eff_proj = sanitize_project_name(project)
+    tracked = load_tracked_conversations(project=eff_proj)
+    ephemeral_cids = {
+        (int(e.get("acct", -1)), str(e.get("convId")))
+        for e in load_sessions_raw()
+        if e.get("ephemeralWipe") and e.get("convId")
+    }
+    scanned: list[dict[str, Any]] = []
+    if tracked:
+        scanned = classify_and_update_state(backend_scan(tracked, spacing_ms=250))
+
+    to_release: list[dict[str, Any]] = []
+    for r in scanned:
+        kind = str(r.get("kind") or "")
+        is_wipe = (int(r["acct"]), str(r.get("convId") or "")) in ephemeral_cids
+        silent = int(r.get("silentSecs") or 0)
+        if is_wipe and is_ephemeral_wipe_reapable(r):
+            to_release.append(r)
+        elif kind in ("DONE_ACKED", "DONE_EMPTY", "GAVE_UP"):
+            to_release.append(r)
+        elif include_done_wait and kind == "DONE_WAIT" and not (r.get("dlUrls") or []):
+            if idle_secs is None or silent >= int(idle_secs):
+                to_release.append(r)
+
+    released = (
+        backend_release_workers(to_release, project=eff_proj, delete_remote=True, force=force)
+        if to_release
+        else []
+    )
+
+    wiped: list[dict[str, Any]] = []
+    if wipe_empty and eff_proj and to_release:
+        rel_accts = sorted({int(r["acct"]) for r in to_release})
+        for a in rel_accts:
+            wiped.append(backend_wipe_account_vm(a, project=eff_proj, model=model, effort=effort, force=force))
+
+    comp_summary: dict[str, Any] = {}
+    orphan_summary: dict[str, int] = {}
+    if compact_slots or prune_state:
+        with state_lock():
+            entries = load_sessions_raw()
+            if compact_slots:
+                entries, comp_summary = compact_account_slots(entries)
+                save_sessions_raw(entries)
+            if prune_state:
+                st = load_state()
+                orphan_summary = prune_orphan_state(st, entries)
+                save_state(st)
+
+    pruned_res_workers = prune_stale_active_workers() if prune_state else 0
+    panel_sync: dict[str, Any] | None = None
+    if sync_panel:
+        try:
+            all_items = load_tracked_conversations(project=None, include_free=True)
+            panel_sync = push_state_to_panel(all_items, force_target=True, replace=True, project=None)
+        except Exception as exc:
+            panel_sync = {"ok": False, "err": str(exc)}
+
+    return {
+        "ok": True,
+        "project": eff_proj,
+        "scanned": len(scanned),
+        "released": released,
+        "wiped_vms": wiped,
+        "compactedSlots": comp_summary,
+        "prunedOrphanState": orphan_summary,
+        "prunedResourceWorkers": pruned_res_workers,
+        "panelSync": panel_sync,
+    }
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
     """Run the cooperative project-scoped backend watcher / daemon."""
     daemon_mode = bool(getattr(args, "daemon", False))
@@ -1114,7 +1229,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if reaped_failovers:
                 enriched = [r for r in enriched if r["name"] not in reaped_failovers]
 
-        # Phase 3b: Auto-release & delete completed ephemeral full-VM wipe conversations
+        # Phase 3b: Auto-release & delete completed or timed-out ephemeral full-VM wipe conversations
         ephemeral_cids = {
             (int(e.get("acct", -1)), str(e.get("convId")))
             for e in load_sessions_raw()
@@ -1124,10 +1239,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             done_wipes = [
                 r for r in enriched
                 if (int(r["acct"]), str(r.get("convId") or "")) in ephemeral_cids
-                and (
-                    r["kind"] == "DONE_EMPTY"
-                    or (r.get("candState") == [2] and "the workspace is empty" in str(r.get("respFull") or r.get("respTail") or "").lower())
-                )
+                and is_ephemeral_wipe_reapable(r)
             ]
             if done_wipes:
                 rel_wipes = backend_release_workers(done_wipes, project=project, delete_remote=True)
@@ -1138,6 +1250,41 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                     flush=True,
                 )
+
+        # Phase 3d: Optional idle auto-release for finished DONE_ACKED workers of this project
+        auto_rel_idle = int(getattr(args, "auto_release_idle_secs", 0) or 0)
+        if auto_rel_idle > 0 and project:
+            idle_reap = [
+                r for r in enriched
+                if r.get("kind") == "DONE_ACKED"
+                and not (r.get("dlUrls") or [])
+                and int(r.get("silentSecs") or 0) >= auto_rel_idle
+                and (int(r["acct"]), str(r.get("convId") or "")) not in ephemeral_cids
+            ]
+            if idle_reap:
+                rel_idle = backend_release_workers(idle_reap, project=project, delete_remote=True)
+                rel_names = {x["name"] for x in rel_idle if x.get("ok")}
+                enriched = [r for r in enriched if r["name"] not in rel_names]
+                for a in sorted({int(r["acct"]) for r in idle_reap if r["name"] in rel_names}):
+                    backend_wipe_account_vm(a, project=project, model=args.model, effort=args.effort)
+                print(
+                    f"BACKEND_AUTO_RELEASED_IDLE project={project} cycle={cycle} count={len(rel_names)} results={json.dumps(rel_idle)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        # Periodic housekeeping: prune orphaned state & expired CLI/Colab records every 20 cycles
+        if cycle % 20 == 0:
+            try:
+                with state_lock():
+                    cur_entries = load_sessions_raw()
+                    st_hk = load_state()
+                    pr = prune_orphan_state(st_hk, cur_entries)
+                    if pr.get("convs") or pr.get("acked") or pr.get("other"):
+                        save_state(st_hk)
+                prune_stale_active_workers()
+            except Exception:
+                pass
 
         # Push updated state to the mounted Fleet Control Panel
         panel_rows = list(enriched) + (free_only if cycle == 1 or cycle % 4 == 1 else [])

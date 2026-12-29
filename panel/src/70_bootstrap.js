@@ -77,7 +77,7 @@
           renderAll();
         }
       } else if (m.type === 'WORKER_RELEASED') {
-        window.__ZED_FLEET_PANEL__?.releaseWorker?.(m.acct, m.name, m.oldConvId);
+        window.__ZED_FLEET_PANEL__?.releaseWorker?.(m.acct, m.name, m.oldConvId, m.newFreeName, m.dropSlot);
       } else if (m.type === 'PROMPT_STARTED') {
         const acct = Number(m.acct);
         const convId = String(m.convId || '').replace(/^c_/, '');
@@ -193,7 +193,7 @@
       }
       return out;
     },
-    releaseWorker: (acct, name, oldConvId = null) => {
+    releaseWorker: (acct, name, oldConvId = null, newFreeName = undefined, dropSlot = false) => {
       const a = Number(acct);
       const wName = String(name || '');
       const nowSec = Math.floor(Date.now() / 1000);
@@ -202,12 +202,15 @@
           delete state.sessions[k];
         }
       }
-      if (wName) {
-        const freeKey = slotKeyFor(a, null, wName);
+      const targetName = newFreeName === undefined ? wName : (newFreeName ? String(newFreeName) : '');
+      const remainingOnAcct = acctSessions(a).length;
+      const shouldCreateFree = !dropSlot && Boolean(targetName) && remainingOnAcct < MAX_WORKERS_PER_ACCOUNT;
+      if (shouldCreateFree) {
+        const freeKey = slotKeyFor(a, null, targetName);
         state.sessions[freeKey] = {
           acct: a,
           convId: null,
-          name: wName,
+          name: targetName,
           project: null,
           title: '',
           kind: 'FREE',
@@ -228,11 +231,23 @@
           draining: false,
         };
       }
+      const accObj = state.accounts[a];
+      if (accObj && !accObj.isDasher) {
+        const curCnt = acctSessions(a).length;
+        if (dropSlot || Number(accObj.targetWorkers || 0) > MAX_WORKERS_PER_ACCOUNT) {
+          accObj.targetWorkers = Math.min(MAX_WORKERS_PER_ACCOUNT, curCnt);
+        }
+      }
       if (state.drawerKey && oldConvId && state.drawerKey === `${a}:${String(oldConvId).replace(/^c_/, '')}`) {
         state.drawerKey = null;
       }
       persistState();
-      addLog('info', `Released worker ${wName} (u/${a}) — session closed, now unnamed & free.`);
+      addLog(
+        'info',
+        shouldCreateFree
+          ? `Released worker ${wName} (u/${a}) — session closed, free slot ${targetName}.`
+          : `Released & pruned excess worker slot ${wName} (u/${a}).`
+      );
       renderAll();
       return { ok: true };
     },

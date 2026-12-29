@@ -17,10 +17,12 @@ from ..config import PANEL_SYNC_CHANNEL, ROSTER_FILE, atomic_write_json, read_js
 from ..js_snippets import ACCOUNT_CTX_HELPER_JS, GQL_HELPER_JS, SCOTTY_UPLOAD_HELPER_JS
 from .state import (
     assert_project_ownership,
+    compact_account_slots,
     load_sessions_raw,
     load_state,
     load_tracked_conversations,
     mark_acked,
+    prune_orphan_state,
     record_conv_action,
     save_sessions_raw,
     save_state,
@@ -320,6 +322,9 @@ def backend_release_workers(
                 pass
             del_res = backend_delete_conversation(acct, cid)
 
+        comp_info: dict[str, Any] = {}
+        new_free_name: str | None = name
+        drop_slot = False
         with state_lock():
             entries = load_sessions_raw()
             found = False
@@ -332,13 +337,21 @@ def backend_release_workers(
                     break
             if not found:
                 entries.append({"name": name, "acct": acct, "convId": None, "project": None})
+            entries, comp_info = compact_account_slots(entries, accts={acct})
+            if f"{acct}:{name}" in comp_info.get("droppedNames", []):
+                drop_slot = True
+                new_free_name = None
+            elif f"{acct}:{name}" in comp_info.get("renamed", {}):
+                new_free_name = comp_info["renamed"][f"{acct}:{name}"]
             save_sessions_raw(entries)
+            st = load_state()
             if cid:
-                st = load_state()
                 key = f"{acct}:{cid}"
                 st.get("convs", {}).pop(key, None)
                 st.get("acked", {}).pop(key, None)
-                save_state(st)
+            prune_orphan_state(st, entries)
+            save_state(st)
+            if cid:
                 roster = read_json(ROSTER_FILE, None)
                 if isinstance(roster, dict) and isinstance(roster.get("tabs"), list):
                     new_tabs = [t for t in roster["tabs"] if cid not in str(t.get("url") or "")]
@@ -349,8 +362,8 @@ def backend_release_workers(
         try:
             ab_eval(
                 f"""(() => {{
-                  const msg = {{ type: 'WORKER_RELEASED', acct: {acct}, name: {json.dumps(name)}, oldConvId: {json.dumps(cid)} }};
-                  try {{ window.__ZED_FLEET_PANEL__?.releaseWorker?.({acct}, {json.dumps(name)}, {json.dumps(cid)}); }} catch (_) {{}}
+                  const msg = {{ type: 'WORKER_RELEASED', acct: {acct}, name: {json.dumps(name)}, oldConvId: {json.dumps(cid)}, newFreeName: {json.dumps(new_free_name)}, dropSlot: {json.dumps(drop_slot)} }};
+                  try {{ window.__ZED_FLEET_PANEL__?.releaseWorker?.({acct}, {json.dumps(name)}, {json.dumps(cid)}, {json.dumps(new_free_name)}, {json.dumps(drop_slot)}); }} catch (_) {{}}
                   try {{ const c = new BroadcastChannel({json.dumps(PANEL_SYNC_CHANNEL)}); c.postMessage(msg); c.close(); }} catch (_) {{}}
                   return true;
                 }})()""",
@@ -363,6 +376,8 @@ def backend_release_workers(
             "name": name,
             "acct": acct,
             "oldConvId": cid,
+            "newFreeName": new_free_name,
+            "dropSlot": drop_slot,
             "ok": True,
             "aborted": abort_res,
             "deleted": del_res,

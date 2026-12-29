@@ -47,7 +47,7 @@ from .state import (
     sync_from_panel,
     tag_project_sessions,
 )
-from .watcher import classify_and_update_state, cmd_watch
+from .watcher import backend_cleanup_sessions, classify_and_update_state, cmd_watch
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,6 +94,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wipe.add_argument("--model", default=DEFAULT_MODEL)
     sp_wipe.add_argument("--effort", default=DEFAULT_EFFORT)
     sp_wipe.add_argument("--force", action="store_true", help="Bypass active-worker safety guard.")
+
+    sp_cln = sub.add_parser("cleanup", help="Release finished/idle/stale sessions for --project, compact per-account FREE slots to <=15, prune orphan state/resource records, and sync the panel.")
+    sp_cln.add_argument("--project", default=argparse.SUPPRESS)
+    sp_cln.add_argument("--wipe-empty", action="store_true", help="Wipe any released account VM that now has zero active workers across all projects.")
+    sp_cln.add_argument("--include-done-wait", action="store_true", help="Also release DONE_WAIT workers (with no pending downloads) idle past --idle-secs.")
+    sp_cln.add_argument("--idle-secs", type=int, default=300, help="Minimum silent seconds before releasing DONE_WAIT workers (default: 300).")
+    sp_cln.add_argument("--no-compact-slots", action="store_true", help="Skip compacting excess/legacy-named FREE slots to <=15/acct.")
+    sp_cln.add_argument("--no-prune-state", action="store_true", help="Skip pruning orphaned STATE_FILE and active_resource_workers.json entries.")
+    sp_cln.add_argument("--no-sync-panel", action="store_true", help="Skip pushing cleaned state to the live Fleet Control Panel.")
+    sp_cln.add_argument("--model", default=DEFAULT_MODEL)
+    sp_cln.add_argument("--effort", default=DEFAULT_EFFORT)
+    sp_cln.add_argument("--force", action="store_true")
 
     sp_lf = sub.add_parser("list-free", help="List unnamed FREE worker slots available to claim by any coordinator instance.")
     sp_lf.add_argument("--acct", type=int, default=None)
@@ -183,6 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_w.add_argument("--auto-resume-wait", action="store_true", default=True)
     sp_w.add_argument("--no-auto-resume-wait", action="store_true")
     sp_w.add_argument("--reap-idle-colab-secs", type=int, default=DEFAULT_COLAB_IDLE_REAP_SECS)
+    sp_w.add_argument("--auto-release-idle-secs", type=int, default=0, help="If >0, automatically release/delete DONE_ACKED Web UI sessions owned by --project after this many silent seconds and wipe empty VMs.")
     sp_w.add_argument("--retry-backoff-base-secs", type=int, default=30, help="Initial per-worker exponential retry backoff in seconds (default: 30).")
     sp_w.add_argument("--retry-backoff-max-secs", type=int, default=960, help="Maximum per-worker exponential retry backoff in seconds before giving up & failing over (default: 960 = 16m).")
     sp_w.add_argument("--max-failover-reruns", type=int, default=2, help="Max automatic dead-session reap & alternate-node reruns per task (default: 2).")
@@ -293,6 +306,20 @@ def main(argv: list[str] | None = None) -> int:
             for a in args.accts
         ]
         print(json.dumps({"wiped_vms": res}, indent=2))
+        return 0
+    if args.cmd == "cleanup":
+        print(json.dumps(backend_cleanup_sessions(
+            project=eff_project,
+            wipe_empty=args.wipe_empty,
+            idle_secs=args.idle_secs,
+            include_done_wait=args.include_done_wait,
+            compact_slots=not args.no_compact_slots,
+            prune_state=not args.no_prune_state,
+            sync_panel=not args.no_sync_panel,
+            model=args.model,
+            effort=args.effort,
+            force=args.force,
+        ), indent=2))
         return 0
     if args.cmd == "list-free":
         free = list_free_slots(acct=args.acct)

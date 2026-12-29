@@ -322,30 +322,47 @@ def prune_stale_active_workers(
     live_colab_sessions: set[tuple[str, str]] | None = None,
     *,
     now_ts: int | None = None,
+    terminal_ttl_secs: int = 900,
 ) -> int:
-    """Flip dead-PID or expired-detached ``WORKING`` records in ``ACTIVE_WORKERS_FILE`` to terminal state."""
+    """Flip dead-PID/expired-detached ``WORKING`` records and delete expired terminal records in ``ACTIVE_WORKERS_FILE``."""
     now = int(time.time() if now_ts is None else now_ts)
     data = read_json(ACTIVE_WORKERS_FILE, {})
     if not isinstance(data, dict) or not data:
         return 0
     pruned = 0
-    for rec in data.values():
-        if not isinstance(rec, dict) or rec.get("kind") != "WORKING":
+    to_delete: list[str] = []
+    for wid, rec in list(data.items()):
+        if not isinstance(rec, dict):
+            to_delete.append(wid)
             continue
-        if rec.get("detached"):
-            age = now - int(rec.get("updatedTs") or 0)
-            pair = (str(rec.get("profile") or ""), str(rec.get("session") or ""))
-            if age > 120 and (live_colab_sessions is None or pair not in live_colab_sessions):
-                rec["kind"] = "DONE"
-                rec["statusLine"] = "Detached job ended (VM idle/gone)"
+        kind = rec.get("kind")
+        svc = str(rec.get("service") or "")
+        age = now - int(rec.get("updatedTs") or 0)
+        if kind == "WORKING":
+            if rec.get("detached"):
+                pair = (str(rec.get("profile") or ""), str(rec.get("session") or ""))
+                if age > 120 and (live_colab_sessions is None or pair not in live_colab_sessions):
+                    rec["kind"] = "DONE"
+                    rec["statusLine"] = "Detached job ended (VM idle/gone)"
+                    rec["pid"] = None
+                    rec["updatedTs"] = now
+                    pruned += 1
+            elif not pid_alive(rec.get("pid")):
+                rec["kind"] = "ERROR"
+                rec["statusLine"] = "Process exited (stale PID)"
                 rec["pid"] = None
                 rec["updatedTs"] = now
                 pruned += 1
-        elif not pid_alive(rec.get("pid")):
-            rec["kind"] = "ERROR"
-            rec["statusLine"] = "Process exited (stale PID)"
-            rec["pid"] = None
-            rec["updatedTs"] = now
+        elif svc == "colab":
+            pair = (str(rec.get("profile") or ""), str(rec.get("session") or ""))
+            is_live_vm = live_colab_sessions is not None and pair in live_colab_sessions
+            if not is_live_vm and (kind != "ERROR" or age > terminal_ttl_secs):
+                to_delete.append(wid)
+        elif kind in ("DONE", "ERROR", None, "") and age > terminal_ttl_secs:
+            to_delete.append(wid)
+    for wid in to_delete:
+        if wid in data:
+            del data[wid]
             pruned += 1
     if pruned > 0:
         atomic_write_json(ACTIVE_WORKERS_FILE, data, sort_keys=True)

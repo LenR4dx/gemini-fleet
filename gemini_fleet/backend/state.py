@@ -10,6 +10,7 @@ from typing import Any
 from ..browser import ab_eval, broadcast_panel_sync
 import hashlib
 from ..config import (
+    MAX_WORKERS_PER_ACCOUNT,
     PANEL_STORAGE_KEY,
     PANEL_SYNC_CHANNEL,
     ROSTER_FILE,
@@ -343,6 +344,114 @@ def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
                     rec["leaseToken"] = str(e["leaseToken"])
         cleaned.append(rec)
     atomic_write_json(SESSIONS_FILE, {"sessions": cleaned})
+
+
+def compact_account_slots(
+    entries: list[dict[str, Any]],
+    *,
+    accts: set[int] | None = None,
+    max_per_acct: int = MAX_WORKERS_PER_ACCOUNT,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Trim excess unleased FREE slots to ``<= max_per_acct`` and canonicalize legacy task-named FREE slots.
+
+    Active sessions (``convId != None``) and unexpired launch leases are NEVER modified or dropped.
+    Returns ``(compacted_entries, summary)`` where ``summary`` includes ``dropped``, ``renamed``, and
+    per-account final slot counts.
+    """
+    now = time.time()
+    by_acct: dict[int, list[dict[str, Any]]] = {}
+    for e in entries:
+        by_acct.setdefault(int(e["acct"]), []).append(dict(e))
+
+    out: list[dict[str, Any]] = []
+    dropped = 0
+    renamed: dict[tuple[int, str], str] = {}
+    dropped_names: set[tuple[int, str]] = set()
+    canon_re = re.compile(r"^u(\d+)_(\d+)$")
+
+    for acct in sorted(by_acct):
+        rows = by_acct[acct]
+        if accts is not None and acct not in accts:
+            out.extend(rows)
+            continue
+        keep_busy: list[dict[str, Any]] = []
+        free_unleased: list[dict[str, Any]] = []
+        for r in rows:
+            if r.get("convId") or slot_has_active_lease(r, now=now):
+                keep_busy.append(r)
+            else:
+                free_unleased.append(r)
+
+        used_names = {str(r["name"]) for r in keep_busy}
+        allowed_free = max(0, int(max_per_acct) - len(keep_busy))
+
+        # Prefer keeping already-canonical `u<acct>_<n>` free slots before legacy task-named ones
+        def _free_sort_key(r: dict[str, Any]) -> tuple[int, int, str]:
+            nm = str(r.get("name") or "")
+            m = canon_re.match(nm)
+            if m and int(m.group(1)) == acct:
+                return (0, int(m.group(2)), nm)
+            return (1, 0, nm)
+
+        free_unleased.sort(key=_free_sort_key)
+        kept_free = free_unleased[:allowed_free]
+        for dr in free_unleased[allowed_free:]:
+            dropped += 1
+            dropped_names.add((acct, str(dr.get("name") or "")))
+
+        # Canonicalize any remaining non-canonical legacy task-named FREE slots to `u<acct>_<k>`
+        next_idx = 1
+        final_free: list[dict[str, Any]] = []
+        for r in kept_free:
+            old_name = str(r.get("name") or "")
+            m = canon_re.match(old_name)
+            if m and int(m.group(1)) == acct and old_name not in used_names:
+                used_names.add(old_name)
+                final_free.append({"name": old_name, "acct": acct, "convId": None, "project": None})
+            else:
+                while f"u{acct}_{next_idx}" in used_names:
+                    next_idx += 1
+                new_name = f"u{acct}_{next_idx}"
+                next_idx += 1
+                used_names.add(new_name)
+                if old_name != new_name:
+                    renamed[(acct, old_name)] = new_name
+                final_free.append({"name": new_name, "acct": acct, "convId": None, "project": None})
+
+        out.extend(keep_busy)
+        out.extend(final_free)
+
+    return out, {
+        "dropped": dropped,
+        "renamed": {f"{a}:{old}": new for (a, old), new in renamed.items()},
+        "droppedNames": sorted(f"{a}:{nm}" for a, nm in dropped_names),
+        "totalSlots": len(out),
+    }
+
+
+def prune_orphan_state(st: dict[str, Any], live_entries: list[dict[str, Any]]) -> dict[str, int]:
+    """Remove orphaned conversation/ack/retry entries from ``STATE_FILE`` no longer in ``SESSIONS_FILE``."""
+    live_keys = {
+        f"{int(e['acct'])}:{str(e['convId']).replace('c_', '', 1)}"
+        for e in live_entries
+        if e.get("convId")
+    }
+    pruned = {"convs": 0, "acked": 0, "other": 0}
+    for bucket, counter_key in (("convs", "convs"), ("acked", "acked")):
+        d = st.get(bucket)
+        if isinstance(d, dict):
+            stale = [k for k in list(d.keys()) if k not in live_keys]
+            for k in stale:
+                d.pop(k, None)
+                pruned[counter_key] += 1
+    for bucket in ("retry", "retry_state", "workers"):
+        d = st.get(bucket)
+        if isinstance(d, dict):
+            stale = [k for k in list(d.keys()) if k not in live_keys]
+            for k in stale:
+                d.pop(k, None)
+                pruned["other"] += 1
+    return pruned
 
 
 def load_tracked_conversations(
