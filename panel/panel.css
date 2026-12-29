@@ -231,6 +231,7 @@ html, body {
 .zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }
 .zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }
 .zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }
+.zf-sess-card.kind-COOLDOWN { border-left: 3px solid #f59e0b; opacity: 0.78; border-style: dashed; }
 .zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }
 .zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
@@ -262,6 +263,7 @@ html, body {
 .zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }
 .zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }
 .zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+.zf-st-COOLDOWN { background: #451a03; color: #fcd34d; border: 1px solid #b45309; }
 .zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }
 .zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }
 .zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }

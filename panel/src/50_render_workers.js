@@ -31,7 +31,7 @@
         text: 'Show free slots',
         onClick: () => {
           state.settings.showFreeSlots = !state.settings.showFreeSlots;
-          if (!state.settings.showFreeSlots && state.settings.filterKind === 'FREE') {
+          if (!state.settings.showFreeSlots && (state.settings.filterKind === 'FREE' || state.settings.filterKind === 'COOLDOWN')) {
             state.settings.filterKind = 'ALL';
           }
           renderTopBar();
@@ -111,12 +111,12 @@
 
   function renderResourceWorkerCard(w, isCompute) {
     const nowSec = Math.floor(Date.now() / 1000);
-    const kind = w.kind === 'DONE' ? 'IDLE' : (w.kind || 'IDLE');
+    const kind = w.kind === 'DONE' ? 'FREE' : (w.kind || 'FREE');
     const cssKind = String(kind).replace('+', '-');
     const ageStr = w.updatedTs ? fmtDur(Math.max(0, nowSec - Number(w.updatedTs))) : '—';
     const showProj = Boolean(w.project && kind === 'WORKING');
     const lineText = w.statusLine || (isCompute ? 'Ready for non-PMU cloud compute' : 'Ready');
-    const isIdle = kind === 'IDLE' || kind === 'FREE';
+    const isIdle = kind === 'IDLE' || kind === 'FREE' || kind === 'COOLDOWN';
     const titleName = isCompute ? (w.session || w.name || w.profile) : (w.name || w.profile);
     const shortChip = isCompute
       ? `Colab · ${shortProf(w.profile)}`
@@ -232,9 +232,12 @@
     const q = state.settings.search.trim().toLowerCase();
     const fp = state.settings.filterProj || 'ALL';
     const includeFree =
-      Boolean(state.settings.showFreeSlots) || state.settings.filterKind === 'FREE' || fp === '__FREE__';
+      Boolean(state.settings.showFreeSlots) ||
+      state.settings.filterKind === 'FREE' ||
+      state.settings.filterKind === 'COOLDOWN' ||
+      fp === '__FREE__';
     let hiddenFreeLlm = 0;
-    const orderRank = { APPROVAL: 0, ZOMBIE: 1, RESUME: 2, WORKING: 3, 'DONE+DL': 4, ERROR: 5, IDLE: 6, FREE: 7, UNKNOWN: 8 };
+    const orderRank = { APPROVAL: 0, ZOMBIE: 1, RESUME: 2, WORKING: 3, 'DONE+DL': 4, ERROR: 5, IDLE: 6, COOLDOWN: 7, FREE: 8, UNKNOWN: 9 };
     const list = Object.values(state.sessions)
       .filter((s) => {
         if (!includeFree && (!s.convId || s.kind === 'FREE')) {
@@ -265,8 +268,8 @@
     const filteredExtraLlm = extraLlmAll
       .filter((w) => {
         if (state.settings.filterAcct !== 'ALL') return false;
-        const wk = w.kind === 'DONE' ? 'IDLE' : w.kind;
-        if (!includeFree && wk === 'FREE') {
+        const wk = w.kind === 'DONE' ? 'FREE' : w.kind;
+        if (!includeFree && (wk === 'FREE' || wk === 'COOLDOWN')) {
           hiddenFreeLlm++;
           return false;
         }
@@ -283,8 +286,8 @@
         return true;
       })
       .sort((a, b) => {
-        const ka = a.kind === 'DONE' ? 'IDLE' : a.kind;
-        const kb = b.kind === 'DONE' ? 'IDLE' : b.kind;
+        const ka = a.kind === 'DONE' ? 'FREE' : a.kind;
+        const kb = b.kind === 'DONE' ? 'FREE' : b.kind;
         const ra = orderRank[ka] ?? 9;
         const rb = orderRank[kb] ?? 9;
         if (ra !== rb) return ra - rb;

@@ -340,9 +340,11 @@ def _build_worker_boxes(
         if act and act.get("kind") == "WORKING":
             kind, sline = "WORKING", act.get("statusLine") or f"Running {DEFAULT_PI_API_MODEL}…"
         elif s["cooledDown"]:
-            kind, sline = "IDLE", f"Cooldown ({max(1, int(s['cooldownSec'] // 60))}m) · credits depleted / rate-limited"
-        elif act and act.get("kind") in ("DONE", "ERROR"):
-            kind, sline = act["kind"], act.get("statusLine") or "Finished"
+            kind, sline = "COOLDOWN", f"Cooldown ({max(1, int(s['cooldownSec'] // 60))}m) · credits depleted / rate-limited"
+        elif act and act.get("kind") == "ERROR":
+            kind, sline = "ERROR", act.get("statusLine") or "Failed"
+        elif act and act.get("kind") == "DONE":
+            kind, sline = "FREE", f"Ready · {act.get('statusLine') or 'Finished'}"
         else:
             kind, sline = "FREE", f"Ready ($100/mo AI Studio promo · {s['envVar']})"
         llm_workers.append({
@@ -363,9 +365,11 @@ def _build_worker_boxes(
         elif not p or not p["oauthReady"]:
             kind, sline = "ERROR", "OAuth missing/expired — run login pi-oauth"
         elif p["oauthCooledDown"]:
-            kind, sline = "IDLE", f"OAuth cooldown/expired ({max(1, int(p['oauthCooldownSec'] // 60))}m) — re-login if 7d expired"
-        elif act and act.get("kind") in ("DONE", "ERROR"):
-            kind, sline = act["kind"], act.get("statusLine") or "Finished"
+            kind, sline = "COOLDOWN", f"OAuth cooldown/expired ({max(1, int(p['oauthCooldownSec'] // 60))}m) — re-login if 7d expired"
+        elif act and act.get("kind") == "ERROR":
+            kind, sline = "ERROR", act.get("statusLine") or "Failed"
+        elif act and act.get("kind") == "DONE":
+            kind, sline = "FREE", f"Ready · {act.get('statusLine') or 'Finished'}"
         else:
             kind, sline = "FREE", "Ready ($100/mo × 12m 3P Ultra OAuth)"
         llm_workers.append({
@@ -387,10 +391,12 @@ def _build_worker_boxes(
             kind, sline = "WORKING", act.get("statusLine") or f"Running {DEFAULT_AGY_MODEL}…"
         elif not a or not a["signedIn"]:
             kind, sline = "ERROR", "Not signed in — run login agy"
-        elif act and act.get("kind") in ("DONE", "ERROR"):
-            kind, sline = act["kind"], act.get("statusLine") or "Finished"
+        elif act and act.get("kind") == "ERROR":
+            kind, sline = "ERROR", act.get("statusLine") or "Failed"
         elif wk is not None and wk <= 0:
-            kind, sline = "IDLE", f"Weekly Gemini quota 0% ({(a or {}).get('weeklyReset') or 'awaiting reset'})"
+            kind, sline = "COOLDOWN", f"Weekly Gemini quota 0% ({(a or {}).get('weeklyReset') or 'awaiting reset'})"
+        elif act and act.get("kind") == "DONE":
+            kind, sline = "FREE", f"Ready ({wk_txt}) · {act.get('statusLine') or 'Finished'}"
         else:
             kind, sline = "FREE", f"Ready ({wk_txt} · 1 worker/account)"
         llm_workers.append({

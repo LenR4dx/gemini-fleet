@@ -81,7 +81,7 @@
   document.body.appendChild(rootEl);
 
   function countKinds() {
-    const c = { ALL: 0, WORKING: 0, 'DONE+DL': 0, APPROVAL: 0, RESUME: 0, ZOMBIE: 0, IDLE: 0, FREE: 0 };
+    const c = { ALL: 0, WORKING: 0, 'DONE+DL': 0, APPROVAL: 0, RESUME: 0, ZOMBIE: 0, IDLE: 0, COOLDOWN: 0, FREE: 0 };
     for (const s of Object.values(state.sessions)) {
       c.ALL++;
       if (c[s.kind] !== undefined) c[s.kind]++;
@@ -89,7 +89,7 @@
     const extraLlm = Array.isArray(state.resources?.llmWorkers) ? state.resources.llmWorkers : [];
     for (const w of extraLlm) {
       c.ALL++;
-      const k = w.kind === 'DONE' ? 'IDLE' : w.kind;
+      const k = w.kind === 'DONE' ? 'FREE' : w.kind;
       if (c[k] !== undefined) c[k]++;
     }
     return c;
@@ -198,6 +198,7 @@
       ['RESUME', `Resume ${counts.RESUME}`, 'resume'],
       ['ZOMBIE', `Zombie ${counts.ZOMBIE}`, 'zombie'],
       ['IDLE', `Idle ${counts.IDLE}`, ''],
+      ['COOLDOWN', `Cooldown ${counts.COOLDOWN}`, 'resume'],
       ['FREE', `Free ${counts.FREE}`, 'free'],
     ];
     for (const [k, label, cls] of pillSpecs) {
@@ -207,7 +208,7 @@
           text: label,
           onClick: () => {
             state.settings.filterKind = k;
-            if (k === 'FREE') state.settings.showFreeSlots = true;
+            if (k === 'FREE' || k === 'COOLDOWN') state.settings.showFreeSlots = true;
             renderTopBar();
             renderControlsBar();
             renderSessions();

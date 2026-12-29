@@ -504,6 +504,50 @@ console.log(JSON.stringify({
             self.assertTrue(out["noTsSame"])
             self.assertTrue(out["noTsDiff"])
 
+    def test_finished_cli_workers_return_free_and_cooldowns_return_cooldown_not_idle(self) -> None:
+        from gemini_fleet.resources import probes as probes_mod
+
+        now_ts = int(colab_mod.time.time())
+        reg = {
+            "agy:gemini0": {"kind": "DONE", "statusLine": "Completed in 800s · LZ-1", "updatedTs": now_ts - 60},
+            "agy:gemini2": {"kind": "ERROR", "statusLine": "Timeout after 1200s", "updatedTs": now_ts - 60},
+            "pi-oauth:gemini0": {"kind": "DONE", "statusLine": "Completed in 500s", "updatedTs": now_ts - 60},
+        }
+        env_slots = [
+            {"slot": "api0", "envVar": "GOOGLE_GEMINI_API_KEY_0", "cooledDown": True, "cooldownSec": 600},
+            {"slot": "api1", "envVar": "GOOGLE_GEMINI_API_KEY_1", "cooledDown": False, "cooldownSec": 0},
+        ]
+        pi_res = [
+            {"profile": "gemini0", "email": "g0@example.com", "oauthReady": True, "oauthCooledDown": False, "oauthCooldownSec": 0},
+            {"profile": "gemini2", "email": "g2@example.com", "oauthReady": True, "oauthCooledDown": True, "oauthCooldownSec": 300},
+        ]
+        agy_res = [
+            {"profile": "gemini0", "email": "g0@example.com", "signedIn": True, "weeklyRemainingPct": 98.0},
+            {"profile": "gemini2", "email": "g2@example.com", "signedIn": True, "weeklyRemainingPct": 100.0},
+        ]
+        with (
+            mock.patch.object(probes_mod, "load_active_workers", return_value=reg),
+            mock.patch.object(probes_mod, "scan_live_cli_processes", return_value={}),
+            mock.patch.object(probes_mod, "load_colab_activity", return_value={}),
+        ):
+            llm, _ = probes_mod._build_worker_boxes(
+                expected_profiles=["gemini0", "gemini2"],
+                env_api_slots=env_slots,
+                pi_res=pi_res,
+                agy_res=agy_res,
+                colab_res=[],
+                now_ts=now_ts,
+            )
+        by_id = {w["id"]: w for w in llm}
+        self.assertEqual(by_id["agy:gemini0"]["kind"], "FREE")
+        self.assertIn("Completed in 800s", by_id["agy:gemini0"]["statusLine"])
+        self.assertEqual(by_id["agy:gemini2"]["kind"], "ERROR")
+        self.assertEqual(by_id["pi-oauth:gemini0"]["kind"], "FREE")
+        self.assertEqual(by_id["pi-oauth:gemini2"]["kind"], "COOLDOWN")
+        self.assertEqual(by_id["pi-api-key:api0"]["kind"], "COOLDOWN")
+        self.assertEqual(by_id["pi-api-key:api1"]["kind"], "FREE")
+        self.assertFalse(any(w["kind"] == "IDLE" for w in llm))
+
 
 if __name__ == "__main__":
     unittest.main()
