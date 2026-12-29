@@ -477,7 +477,7 @@ def _resolve_queued_job_target_acct(spec: dict[str, Any], launched_accts: set[in
             if a in launched_accts:
                 return (a, False)
             return (a, bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"]))
-        return (None, True)
+        # Fresh custom worker name (not yet in sessions.json): fall through to wildcard ready-account selection.
     # Wildcard account: find any free unleased slot whose account pacer is ready right now.
     exclude_accts = {int(x) for x in (spec.get("excludeAccts") or [])}
     entries = load_sessions_raw()
@@ -661,6 +661,8 @@ def _unclaim_slot_if_empty(acct: int, name: str, *, lease_token: str | None = No
             if int(e["acct"]) == acct and e["name"] == name and not e.get("convId"):
                 if lease_token is not None and e.get("leaseToken") and e.get("leaseToken") != lease_token:
                     continue
+                if e.get("prevSlotName"):
+                    e["name"] = str(e.pop("prevSlotName"))
                 e["project"] = None
                 e.pop("reservedUntilTs", None)
                 e.pop("reservedProject", None)
@@ -1142,6 +1144,7 @@ def backend_prompt_batch(
                         e["convId"] = str(final_cid)
                         if eff_proj:
                             e["project"] = eff_proj
+                        e.pop("prevSlotName", None)
                         e.pop("reservedUntilTs", None)
                         e.pop("reservedProject", None)
                         e.pop("leaseToken", None)
@@ -1273,12 +1276,21 @@ def backend_claim_and_start(
         ) -> tuple[dict[str, Any], str | None] | None:
             nonlocal entries_dirty
             excl = exclude_accts or set()
+            rename_fresh_name = False
+            if want_name:
+                existing_named = [e for e in entries if e["name"] == want_name]
+                if existing_named:
+                    # Exact slot already exists: only allow claiming it if it is actually free & unowned.
+                    rename_fresh_name = False
+                else:
+                    # Fresh custom task name (e.g. w240_01): claim any free unnamed slot and rename it atomically.
+                    rename_fresh_name = True
             cands = []
             for e in entries:
                 key = (int(e["acct"]), str(e["name"]))
                 if key in used_slots or e.get("project") or slot_has_active_lease(e, now=now_ts):
                     continue
-                if want_name and e["name"] != want_name:
+                if want_name and not rename_fresh_name and e["name"] != want_name:
                     continue
                 if want_acct is not None and int(e["acct"]) != int(want_acct):
                     continue
@@ -1296,7 +1308,13 @@ def backend_claim_and_start(
                 return None
             cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
             chosen = cands[0][4]
-            used_slots.add((int(chosen["acct"]), str(chosen["name"])))
+            old_name = str(chosen["name"])
+            used_slots.add((int(chosen["acct"]), old_name))
+            if rename_fresh_name and want_name:
+                chosen["prevSlotName"] = old_name
+                chosen["name"] = want_name
+                used_slots.add((int(chosen["acct"]), want_name))
+                entries_dirty = True
             tok: str | None = None
             if not chosen.get("convId"):
                 active_cnt[int(chosen["acct"])] = active_cnt.get(int(chosen["acct"]), 0) + 1

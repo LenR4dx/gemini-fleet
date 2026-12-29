@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest import mock
 
+from gemini_fleet.backend import dispatch as bdisp
 from gemini_fleet.backend import state as bstate
 from gemini_fleet.backend import watcher as bwatch
 from gemini_fleet.resources import profiles as rprof
@@ -84,6 +85,44 @@ class SessionAndSlotCleanupTests(unittest.TestCase):
         self.assertTrue(bwatch.is_ephemeral_wipe_reapable({"kind": "DONE_WAIT", "candState": [2], "ageSecs": 650}))
         self.assertFalse(bwatch.is_ephemeral_wipe_reapable({"kind": "LIVE", "candState": [1], "ageSecs": 900}))
         self.assertFalse(bwatch.is_ephemeral_wipe_reapable({"kind": "DONE_WAIT", "candState": [2], "respTail": "still checking", "ageSecs": 60}))
+
+    def test_claim_and_start_renames_free_canonical_slot_and_restores_on_unclaim(self) -> None:
+        entries = [
+            {"name": "u0_1", "acct": 0, "convId": None, "project": None},
+            {"name": "u0_2", "acct": 0, "convId": None, "project": None},
+            {"name": "busy_w", "acct": 0, "convId": "cid_busy", "project": "zed"},
+        ]
+        saved: list[list[dict]] = []
+
+        def fake_save(es: list[dict]) -> None:
+            saved.append(json.loads(json.dumps(es)))
+            entries[:] = es
+
+        launched_jobs: list[tuple] = []
+
+        def fake_prompt_batch(jobs, **kwargs):
+            launched_jobs.extend(jobs)
+            return [{"name": j[0]["name"], "acct": j[0]["acct"], "ok": True} for j in jobs]
+
+        with mock.patch.object(bdisp, "load_sessions_raw", side_effect=lambda: entries), \
+             mock.patch.object(bdisp, "save_sessions_raw", side_effect=fake_save), \
+             mock.patch.object(bdisp, "load_state", return_value={"convs": {"0:cid_busy": {"kind": "LIVE"}}}), \
+             mock.patch.object(bdisp, "backend_prompt_batch", side_effect=fake_prompt_batch):
+            res = bdisp.backend_claim_and_start("zed", [
+                {"acct": 0, "name": "w240_01", "text": "# Project: zed\nhello"},
+                {"acct": 0, "name": "busy_w", "text": "# Project: zed\ndup"},
+            ])
+            # Fresh custom name renamed u0_1 -> w240_01; colliding active name refused.
+            self.assertEqual(len(launched_jobs), 1)
+            self.assertEqual(launched_jobs[0][0]["name"], "w240_01")
+            self.assertEqual(launched_jobs[0][0]["prevSlotName"], "u0_1")
+            self.assertTrue(any(r.get("name") == "w240_01" and r.get("ok") for r in res))
+            self.assertTrue(any(r.get("name") == "busy_w" and r.get("error") == "no_unnamed_free_worker_available" for r in res))
+            # Unclaiming a failed launch restores prevSlotName u0_1
+            tok = launched_jobs[0][5]
+            bdisp._unclaim_slot_if_empty(0, "w240_01", lease_token=tok)
+            self.assertEqual(entries[0]["name"], "u0_1")
+            self.assertNotIn("prevSlotName", entries[0])
 
 
 if __name__ == "__main__":
