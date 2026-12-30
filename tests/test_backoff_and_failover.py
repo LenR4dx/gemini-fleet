@@ -270,6 +270,25 @@ class MissingDownloadCardTests(unittest.TestCase):
                 "zipNames": ["w13_deliverable.zip"],
             })
         )
+        # Sibling worker's zip on a shared VM must NEVER trigger a false nudge
+        self.assertIsNone(
+            dispatch.detect_missing_download_card_zip({
+                "name": "w321_fw_net_server_real_sockets",
+                "kind": "DONE_WAIT",
+                "dlUrls": [],
+                "zipNames": ["s1_v25.xz.zip", "rt_wave3.tar.xz.zip", "w264_3tier_resolver_and_autodl.zip"],
+            })
+        )
+        # Own matching zip is preferred over sibling zips
+        self.assertEqual(
+            dispatch.detect_missing_download_card_zip({
+                "name": "w321_fw_net_server_real_sockets",
+                "kind": "DONE_WAIT",
+                "dlUrls": [],
+                "zipNames": ["w264_3tier_resolver_and_autodl.zip", "w321_fw_net_server_real_sockets.zip"],
+            }),
+            "w321_fw_net_server_real_sockets.zip",
+        )
 
     def test_missing_download_card_prompt_and_watcher_routing(self) -> None:
         row = {

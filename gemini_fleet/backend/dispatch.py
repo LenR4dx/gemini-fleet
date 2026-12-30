@@ -64,7 +64,11 @@ DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "Do NOT stop to ask for confirmation.",
 )
 
-_INPUT_TOOL_ZIP_RE = re.compile(r"^(?:stage\d+[^/]*\.xz\.zip|toolchain[^/]*\.zip)$", re.I)
+_INPUT_TOOL_ZIP_RE = re.compile(
+    r"^(?:stage\d+[^/]*\.xz\.zip|toolchain[^/]*\.zip|.*\.tar\.xz\.zip|.*\.xz\.zip)$",
+    re.I,
+)
+_WORKER_ID_PREFIX_RE = re.compile(r"^(w\d+)[_-]", re.I)
 
 
 def detect_missing_download_card_zip(row: dict[str, Any]) -> str | None:
@@ -72,7 +76,8 @@ def detect_missing_download_card_zip(row: dict[str, Any]) -> str | None:
 
     Returns ``None`` when ``dlUrls`` is already populated, when the turn failed, when the worker is not
     paused/waiting (``DONE_WAIT`` / ``DONE_RESUME``), or when the only mentioned `.zip` names are input
-    prompt attachments (from ``originSpec.attachments`` or common toolchain bundles like ``stage2_o3.xz.zip``).
+    prompt attachments (from ``originSpec.attachments`` or ``*.xz.zip`` toolchains) or a sibling worker's
+    archive on a shared VM (different ``w<N>_`` prefix from ``row["name"]``).
     """
     if row.get("dlUrls"):
         return None
@@ -89,12 +94,25 @@ def detect_missing_download_card_zip(row: dict[str, Any]) -> str | None:
         for a in (origin.get("attachments") or [])
         if str(a).strip()
     }
-    candidates = [
-        z for z in raw_zips
-        if z.lower() not in input_names and not _INPUT_TOOL_ZIP_RE.match(z)
-    ]
+    wname = str(row.get("name") or "").strip().lower()
+    wm = _WORKER_ID_PREFIX_RE.match(wname)
+    worker_id_pfx = wm.group(1).lower() if wm else None
+    candidates = []
+    for z in raw_zips:
+        zl = z.lower()
+        if zl in input_names or _INPUT_TOOL_ZIP_RE.match(z):
+            continue
+        zm = _WORKER_ID_PREFIX_RE.match(zl)
+        if worker_id_pfx and zm and zm.group(1).lower() != worker_id_pfx:
+            continue
+        candidates.append(z)
     if not candidates:
         return None
+    if wname:
+        for z in candidates:
+            stem = z[:-4].lower()
+            if stem == wname or (worker_id_pfx and stem.startswith(worker_id_pfx + "_")):
+                return z
     for z in candidates:
         zl = z.lower()
         if any(tok in zl for tok in ("deliverable", "patch", "artifact", "bundle", "result")):
