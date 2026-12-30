@@ -701,7 +701,8 @@ def push_state_to_panel(
     if not rows:
         return {"ok": True, "pushed": 0}
     proj_filter = sanitize_project_name(project)
-    eff_replace = bool(replace and proj_filter is None)
+    eff_replace = bool(replace)
+    replace_project = proj_filter if replace and proj_filter is not None else None
     st = load_state()
     acked = st.get("acked", {})
     convs = st.get("convs", {})
@@ -783,7 +784,7 @@ def push_state_to_panel(
         })
     js = f"""(() => {{
       const sessions = {json.dumps(payload)};
-      const opts = {{ forceTarget: {json.dumps(force_target)}, replace: {json.dumps(eff_replace)}, liveUpdate: true }};
+      const opts = {{ forceTarget: {json.dumps(force_target)}, replace: {json.dumps(eff_replace)}, replaceProject: {json.dumps(replace_project)}, liveUpdate: true }};
       let direct = null;
       try {{
         if (window.__ZED_FLEET_PANEL__?.seedSessions) {{
@@ -792,7 +793,7 @@ def push_state_to_panel(
       }} catch (e) {{ direct = {{ err: String(e) }}; }}
       try {{
         const ch = new BroadcastChannel({json.dumps(PANEL_SYNC_CHANNEL)});
-        ch.postMessage({{ type: 'SYNC_STATE', sessions, forceTarget: opts.forceTarget, replace: opts.replace, liveUpdate: true }});
+        ch.postMessage({{ type: 'SYNC_STATE', sessions, forceTarget: opts.forceTarget, replace: opts.replace, replaceProject: opts.replaceProject, liveUpdate: true }});
         ch.close();
       }} catch (_) {{}}
       return JSON.stringify({{ ok: true, pushed: sessions.length, direct }});

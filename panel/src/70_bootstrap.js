@@ -154,6 +154,7 @@
         window.__ZED_FLEET_PANEL__?.seedSessions(m.sessions, {
           forceTarget: !!m.forceTarget,
           replace: !!m.replace,
+          replaceProject: m.replaceProject || null,
           liveUpdate: m.type === 'SYNC_STATE' || !!m.liveUpdate,
         });
       } else if (m.type === 'RESOURCES_UPDATE' && m.resources && typeof m.resources === 'object') {
@@ -408,8 +409,10 @@
         }
       }
       if (opts?.replace && incomingKeys.size > 0) {
-        for (const k of Object.keys(state.sessions)) {
-          if (!incomingKeys.has(k)) delete state.sessions[k];
+        const rp = opts?.replaceProject ? String(opts.replaceProject) : null;
+        for (const [k, s] of Object.entries(state.sessions)) {
+          if (incomingKeys.has(k)) continue;
+          if (!rp || s.project === rp) delete state.sessions[k];
         }
       }
       state.lastSessionPollTs = Date.now();
