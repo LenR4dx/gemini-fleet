@@ -386,18 +386,48 @@ def backend_release_workers(
 
 
 def backend_list_convs(acct: int, limit: int = 20) -> dict[str, Any]:
-    """Enumerate recent conversations for account ``acct`` via ``MaZiqc``."""
+    """Enumerate recent conversations (including Agent/Task sessions) via GraphQL, falling back to ``MaZiqc``."""
     js = f"""(async () => {{
 {ACCOUNT_CTX_HELPER_JS}
-  const r = await batchRpc({acct}, 'MaZiqc', [{int(limit)}, null, [0, null, 1]], `/u/{acct}/app`);
+{GQL_HELPER_JS}
+  const lim = Math.max(1, Math.min(200, {int(limit)}));
+  try {{
+    const convs = [];
+    let cursor = null;
+    for (let page = 0; page < 4 && convs.length < lim; page++) {{
+      const batch = Math.min(50, lim - convs.length);
+      const g = await gqlExecuteQuery({acct}, 'RecentConversationsListPaginationQuery', {{ count: batch, cursor }});
+      const conn = g?.body?.data?.viewer?.conversations;
+      if (!g?.ok || !conn || !Array.isArray(conn.edges)) break;
+      for (const e of conn.edges) {{
+        const n = e?.node || {{}};
+        convs.push({{
+          convId: String(n.conversationId || '').replace(/^c_/, ''),
+          title: n.title || '',
+          timestamp: n.timestamp || null,
+          conversationType: n.conversationType || null,
+          isAgentChat: !!n.isAgentChat,
+          conversationState: n.conversationState || null,
+          pinned: !!n.pinned,
+        }});
+      }}
+      if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
+      cursor = conn.pageInfo.endCursor;
+    }}
+    if (convs.length > 0 || cursor === null) {{
+      return JSON.stringify({{ ok: true, status: 200, source: 'graphql', acct: {acct}, count: convs.length, convs }});
+    }}
+  }} catch (_) {{}}
+  const r = await batchRpc({acct}, 'MaZiqc', [lim, null, [0, null, 1]], `/u/{acct}/app`);
   const list = Array.isArray(r.parsed?.[2]) ? r.parsed[2] : [];
   const convs = list.map(c => ({{
     convId: String(c?.[0] || '').replace(/^c_/, ''),
     title: c?.[1] || '',
     tsSec: Array.isArray(c?.[5]) ? c[5][0] : null,
     lastCand: c?.[21] || null,
+    isAgentChat: false,
   }}));
-  return JSON.stringify({{ ok: r.status === 200, status: r.status, acct: {acct}, count: convs.length, convs }});
+  return JSON.stringify({{ ok: r.status === 200, status: r.status, source: 'MaZiqc', acct: {acct}, count: convs.length, convs }});
 }})()"""
     res = ab_eval(js, timeout=30)
     return res if isinstance(res, dict) else {"ok": False, "raw": res}

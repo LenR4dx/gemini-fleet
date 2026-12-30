@@ -14,6 +14,7 @@ DEFAULT_GQL_SIGS = {
     "useModelPreferenceMutationMutation": "2/XYxmSxFeZgKMh2zJPBJl8f7iRaphxaHJk7xpXlk8IIM=",
     "ChatLayoutSurfaceBootstrapQuery": "2/Y5KNGiBon8k8KuszLa/F18U51B7Px/FSuxoRQ4CgpRc=",
     "useDeleteConversationMutation": "2/tdJ4zFa8opZfTfpdLPEa9x9Vwqp+aFSZ7H8xsdLhj84=",
+    "RecentConversationsListPaginationQuery": "2/D3jdhX/udMix4it+T6eDXGH1gAbN4HAfReVzGY/qiBA=",
 }
 
 GQL_HELPER_JS = r"""
@@ -32,6 +33,7 @@ GQL_HELPER_JS = r"""
     useModelPreferenceMutationMutation: '2/XYxmSxFeZgKMh2zJPBJl8f7iRaphxaHJk7xpXlk8IIM=',
     ChatLayoutSurfaceBootstrapQuery: '2/Y5KNGiBon8k8KuszLa/F18U51B7Px/FSuxoRQ4CgpRc=',
     useDeleteConversationMutation: '2/tdJ4zFa8opZfTfpdLPEa9x9Vwqp+aFSZ7H8xsdLhj84=',
+    RecentConversationsListPaginationQuery: '2/D3jdhX/udMix4it+T6eDXGH1gAbN4HAfReVzGY/qiBA=',
   };
   function getGqlSig(opName) {
     return window.__zedGqlSigs[opName] || DEFAULT_GQL_SIGS[opName] || null;
