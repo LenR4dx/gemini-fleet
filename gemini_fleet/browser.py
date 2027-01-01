@@ -179,12 +179,15 @@ def ab_eval(
                     cmd,
                     input=js if effective_stdin else None,
                     text=True,
-                    stderr=subprocess.STDOUT,
+                    stderr=subprocess.PIPE,
                     timeout=timeout,
                 ).strip()
             if not raw:
-                return None
-            val = json.loads(raw)
+                raise RuntimeError("ab_eval returned empty output; execution outcome is unknown")
+            try:
+                val = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("ab_eval returned invalid JSON; execution outcome is unknown") from exc
             if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
                 try:
                     return json.loads(val)
@@ -192,7 +195,7 @@ def ab_eval(
                     return val
             return val
         except subprocess.CalledProcessError as exc:
-            out = (exc.output or "").strip()
+            out = " ".join(str(part).strip() for part in (exc.output, exc.stderr) if part)
             last_err = RuntimeError(f"ab_eval rc={exc.returncode}: {out[:300]}")
             if attempt < retries and any(tok in out for tok in _TRANSIENT_CDP_ERRORS):
                 time.sleep(2.5)

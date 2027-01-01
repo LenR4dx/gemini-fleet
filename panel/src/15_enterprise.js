@@ -132,6 +132,9 @@ const ZF_ENTERPRISE = (() => {
   }
 
   async function widgetRpc(rpcName, payload) {
+    if (!['https://enterprise.gemini.google.com', 'https://enterprise.gemini.cloud.google'].includes(pageOrigin())) {
+      return { ok: false, error: 'enterprise_surface_required' };
+    }
     const cid = configIdFromPath(pagePath());
     if (!cid) return { ok: false, error: 'missing_config' };
     const hosts = readHosts();
@@ -199,9 +202,9 @@ const ZF_ENTERPRISE = (() => {
   }
 
   function resolveApproval(mode) {
-    const m = String(mode || 'AUTO').trim().toUpperCase().replace(/^APPROVAL_MODE_/, '');
+    const m = String(mode || 'ASK').trim().toUpperCase().replace(/^APPROVAL_MODE_/, '');
     if (m === 'ASK' || m === 'AUTO' || m === 'ALWAYS_APPROVE') return m;
-    return 'AUTO';
+    return 'ASK';
   }
 
   function buildTaskPayload(opts) {
@@ -474,17 +477,19 @@ const ZF_ENTERPRISE = (() => {
   }
 
   function detect() {
-    const host = (typeof location !== 'undefined' && location.hostname) || '';
-    const enterprise = host === 'enterprise.gemini.google.com' || host === 'enterprise.gemini.cloud.google';
-    const models = listModelsSync();
+    const origin = pageOrigin();
+    const enterprise = origin === 'https://enterprise.gemini.google.com' || origin === 'https://enterprise.gemini.cloud.google';
+    const consumer = origin === 'https://gemini.google.com';
+    const models = enterprise ? listModelsSync() : { models: [], fallback: false };
     return {
-      ok: enterprise,
-      surface: enterprise ? 'enterprise' : 'consumer',
+      ok: enterprise || consumer,
+      surface: enterprise ? 'enterprise' : (consumer ? 'consumer' : 'unknown'),
       authuser: authuserFromPath(pagePath()),
       configPresent: !!configIdFromPath(pagePath()),
       location: 'global',
       origin: pageOrigin(),
       modelNames: models.models.map((m) => m.name),
+      modelsVerified: enterprise && !models.fallback,
       email: (typeof wiz().oPEP7c === 'string' && wiz().oPEP7c.indexOf('@') > 0) ? wiz().oPEP7c : '',
     };
   }
@@ -513,6 +518,7 @@ const ZF_ENTERPRISE = (() => {
       taskCounts: counts,
       taskCount: tasks.length,
       models: info.modelNames,
+      modelsVerified: info.modelsVerified,
       projectCount: projects.count || 0,
       email: info.email || '',
       error: listed.ok ? null : (listed.error || 'list_failed'),

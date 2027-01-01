@@ -1441,6 +1441,10 @@ def backend_approve_batch(
         acct = int(tgt["acct"])
         cid = tgt["convId"]
         if item_surface(tgt, ambient) == SURFACE_ENTERPRISE:
+            if actor == "watcher":
+                results.append({"ok": False, "name": tgt.get("name"), "acct": acct, "convId": cid,
+                                "error": "enterprise_approval_requires_explicit_action"})
+                continue
             results.append(resume_task(tgt, actor=actor))
             continue
         prev_ts = last_acct_ts.get(acct, 0.0)

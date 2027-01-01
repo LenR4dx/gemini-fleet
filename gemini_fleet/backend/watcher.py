@@ -285,7 +285,8 @@ def classify_and_update_state(
             if surface == SURFACE_ENTERPRISE and not r.get("err"):
                 est = str(r.get("state") or "").upper()
                 if est in ("IDLE", "COMPLETED", "CANCELLED", "SUSPENDED"):
-                    kind = "DONE_ACKED"
+                    # The widget state alone does not prove a successful result.
+                    kind = "UNKNOWN"
                     err_streak = 0
                 elif est == "FAILED":
                     kind = "ERROR"

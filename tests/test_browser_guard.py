@@ -18,6 +18,17 @@ from gemini_fleet.panel import controller
 
 
 class BrowserOriginGuardTests(unittest.TestCase):
+    def test_ab_eval_reports_ambiguous_empty_or_invalid_output_without_retry(self) -> None:
+        with mock.patch.object(browser, "assert_session_daemon_alive"), \
+             mock.patch.object(browser, "read_session_target", return_value=None):
+            for output in ("", "warning: invalid output"):
+                with self.subTest(output=output), \
+                     mock.patch.object(browser.subprocess, "check_output", return_value=output) as call:
+                    with self.assertRaisesRegex(RuntimeError, "execution outcome is unknown"):
+                        browser.ab_eval("1+1")
+                    self.assertEqual(call.call_count, 1)
+                    self.assertEqual(call.call_args.kwargs["stderr"], browser.subprocess.PIPE)
+
     def _setup_live_session(self, tmp: Path, session: str, target_payload: dict | None = None) -> None:
         (tmp / f"{session}.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
         (tmp / f"{session}.sock").write_text("", encoding="utf-8")

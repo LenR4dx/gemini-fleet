@@ -178,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nw.add_argument("--effort", default=DEFAULT_EFFORT)
     sp_nw.add_argument("--no-register", action="store_true")
     sp_nw.add_argument("--force", action="store_true", help="Override the 15-worker per-account guard.")
-    sp_nw.add_argument("--approval", default=None, choices=["ASK", "AUTO", "ALWAYS_APPROVE"], help="Enterprise approval mode. Consumer ignores this. Default AUTO.")
+    sp_nw.add_argument("--approval", default=None, choices=["ASK", "AUTO", "ALWAYS_APPROVE"], help="Enterprise approval mode. Consumer ignores this. Default ASK.")
 
     sub.add_parser("surface", help="Detect whether the attached tab is Consumer or Enterprise. Output is redacted.")
 

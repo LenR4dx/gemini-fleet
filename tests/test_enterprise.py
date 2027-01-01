@@ -94,6 +94,29 @@ def _sapisid_part(label: str, cookie: str, ts: int, origin: str) -> str:
 
 
 class SurfaceRoutingTests(unittest.TestCase):
+    def test_enterprise_operation_rejects_wrong_account_and_surface_before_rpc(self) -> None:
+        from gemini_fleet.enterprise import invoke
+
+        def run_in_page(js: str, **_kwargs: object) -> str:
+            script = """
+global.location = JSON.parse(process.env.TEST_LOCATION);
+global.fetch = () => { throw new Error('unexpected remote call'); };
+(async () => { process.stdout.write(await eval(process.env.TEST_JS)); })()
+  .catch(e => { console.error(e); process.exit(1); });
+"""
+            for location in (
+                {"origin": "https://enterprise.gemini.google.com", "pathname": f"/u/1/cid/{SYN_CID}"},
+                {"origin": "https://gemini.google.com", "pathname": f"/cid/{SYN_CID}"},
+                {"origin": "https://enterprise.gemini.google.com", "pathname": "/app"},
+            ):
+                env = dict(os.environ, TEST_JS=js, TEST_LOCATION=json.dumps(location))
+                result = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(result.stdout)["error"], "enterprise_account_or_surface_mismatch")
+            return json.dumps({"ok": False, "error": "enterprise_account_or_surface_mismatch"})
+
+        with mock.patch("gemini_fleet.enterprise.ab_eval", side_effect=run_in_page):
+            self.assertFalse(invoke("createTask", {"prompt": "test"}, expected_acct=0)["ok"])
+
     def test_failed_followup_is_not_replayed_without_parent(self) -> None:
         out = _node_enterprise("SAPISID=synthetic", """
   window.WIZ_global_data = {mUhl2b: 'AIzaSyntheticTestKey1234567890123',
@@ -247,6 +270,25 @@ class SurfaceRoutingTests(unittest.TestCase):
 
 
 class EnterpriseClientTests(unittest.TestCase):
+    def test_consumer_detection_does_not_report_enterprise_models(self) -> None:
+        out = _node_enterprise("", """
+  location.origin = 'https://gemini.google.com';
+  location.pathname = '/u/1/app';
+  return api.detect();
+""")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["surface"], "consumer")
+        self.assertEqual(out["modelNames"], [])
+        self.assertFalse(out["modelsVerified"])
+
+    def test_watcher_cannot_automatically_approve_enterprise_task(self) -> None:
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+             mock.patch("gemini_fleet.enterprise.resume_task") as resume, \
+             mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}):
+            result = disp.backend_approve_batch([{"name": "w", "acct": 0, "convId": "1234", "surface": "enterprise"}], actor="watcher")
+        resume.assert_not_called()
+        self.assertEqual(result[0]["error"], "enterprise_approval_requires_explicit_action")
+
     def test_authorization_hash_uses_page_origin_and_fake_cookies(self) -> None:
         ts = 1700000000
         origin = "https://enterprise.gemini.google.com"
@@ -397,8 +439,9 @@ class EnterpriseClientTests(unittest.TestCase):
     def test_scan_keeps_hex_conversations_on_the_consumer_rpc(self) -> None:
         calls: list[str] = []
 
-        def fake_invoke(method: str, arg: object = None, timeout: int = 45) -> dict:
+        def fake_invoke(method: str, arg: object = None, timeout: int = 45, expected_acct: int | None = None) -> dict:
             calls.append(method)
+            self.assertEqual(expected_acct, 0)
             return {
                 "ok": True,
                 "mapped": {
@@ -458,7 +501,7 @@ class EnterpriseClientTests(unittest.TestCase):
         self.assertIn("PACER_REACHED", str(ctx.exception))
         paced.assert_called_once()
 
-    def test_watcher_acks_terminal_enterprise_tasks(self) -> None:
+    def test_watcher_does_not_claim_success_without_enterprise_result(self) -> None:
         box: dict = {"convs": {}, "acked": {}}
 
         def load() -> dict:
@@ -489,9 +532,9 @@ class EnterpriseClientTests(unittest.TestCase):
              mock.patch.object(watcher, "save_state", side_effect=save), \
              mock.patch.object(watcher, "load_sessions_raw", return_value=[]):
             rows = watcher.classify_and_update_state(scan)
-        self.assertEqual(rows[0]["kind"], "DONE_ACKED")
+        self.assertEqual(rows[0]["kind"], "UNKNOWN")
         record = saved["st"]["convs"]["ent:0:123456"]
-        self.assertEqual(record["kind"], "DONE_ACKED")
+        self.assertEqual(record["kind"], "UNKNOWN")
         self.assertEqual(record["surface"], "enterprise")
         self.assertEqual(record["agentId"], "rcd9mm0u-9")
         self.assertNotIn("0:123456", saved["st"]["convs"])

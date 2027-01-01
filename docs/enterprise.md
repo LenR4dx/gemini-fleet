@@ -20,7 +20,7 @@ Enterprise tasks are Discovery Engine widget RPCs (`widgetCreateTask`, `widgetGe
 
 Local state keys for Enterprise workers are `ent:<authuser>:<taskId>` so they cannot collide with a consumer conversation on authuser 0. Consumer keys stay `<authuser>:<convId>`.
 
-Approval is sent as `ASK`, `AUTO`, or `ALWAYS_APPROVE`. The default is `AUTO`. Pass `--approval ASK` or `--approval ALWAYS_APPROVE` on `new-worker` when the Enterprise account should stop for confirmation. The widget schema has no `effortLevel` field, so Fleet stores the requested effort on the local worker record and does not send it.
+Approval is sent as `ASK`, `AUTO`, or `ALWAYS_APPROVE`. The default is `ASK`; other modes require explicit selection. Enterprise approval requests are not automatically approved by the watcher. The widget schema has no `effortLevel` field, so Fleet stores the requested effort on the local worker record and does not send it.
 
 ## Dashboard
 
@@ -38,4 +38,4 @@ The account strip shows an Enterprise chip and the note "Enterprise · server-en
 
 ## Limits
 
-v1 uses the account already signed in on the attached tab. Task follow-up is a new task with `parentTaskId`, not a BardChatUi turn. A task that leaves `WORKING` for `IDLE` is finished for the watcher. File upload is unsupported. Quotas are whatever the Enterprise project enforces; Fleet reports the reason and does not invent a credit pool. `widgetDeleteTask` can be forbidden for a Business role even when cancel is allowed.
+The current backend uses the account on the attached tab; it does not yet provide stable account identity or safe automatic routing across mixed surfaces. Account indexes can change when Google accounts are reordered, so do not use this prototype for mixed-account mutations until identity binding is implemented. Task follow-up is a new task with `parentTaskId`, not a BardChatUi turn. The watcher reports terminal states as unknown until it can validate the actual result. Full result retrieval and file upload are not implemented. Historical task failure reasons are diagnostics, not authoritative current quota. `widgetDeleteTask` can be forbidden for a Business role even when cancel is allowed. Model lists marked `modelsVerified: false` are fallback hints, not evidence of entitlement.

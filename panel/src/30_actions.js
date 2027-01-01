@@ -280,7 +280,7 @@
               if (res && res.ok) await pollAllSessions(act.storageKey || `ent:${acct}:${act.convId}`);
             } else {
               const initMsg = 'Ready for task assignment — reply "READY".';
-              const res = await ZF_ENTERPRISE.createTask({ prompt: initMsg, model: '4 Neon', effort: 'high', approvalMode: 'AUTO' });
+              const res = await ZF_ENTERPRISE.createTask({ prompt: initMsg, model: '4 Neon', effort: 'high', approvalMode: 'ASK' });
               state.lastAcctActionTs[acct] = Date.now();
               if (res && res.ok && res.taskId) {
                 const existingNames = new Set(acctSessions(acct).map((s) => s.name));

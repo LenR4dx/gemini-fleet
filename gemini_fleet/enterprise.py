@@ -78,13 +78,26 @@ def _drop_public(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def invoke(method: str, arg: Any = None, *, timeout: int = 60) -> Any:
+def invoke(method: str, arg: Any = None, *, timeout: int = 60, expected_acct: int | None = None) -> Any:
     """Call one ``ZF_ENTERPRISE`` method inside the attached tab."""
     if method not in _METHODS:
         raise ValueError(f"unknown enterprise method {method}")
     payload = "undefined" if arg is None else json.dumps(arg)
     source = _JS_PATH.read_text(encoding="utf-8")
-    js = "(async () => {\n" + source + f"\n  return JSON.stringify(await ZF_ENTERPRISE.{method}({payload}));\n}})()"
+    guard = ""
+    if expected_acct is not None:
+        guard = f"""
+  const fleetOrigin = location.origin;
+  const fleetPath = location.pathname;
+  const fleetAccount = fleetPath.match(/\\/u\\/(\\d+)(?:\\/|$)/);
+  if (!['https://enterprise.gemini.google.com', 'https://enterprise.gemini.cloud.google'].includes(fleetOrigin) ||
+      !/\\/cid\\/[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}(?:\\/|$)/i.test(fleetPath) ||
+      /\\/sorry(?:\\/|$)/.test(fleetPath) ||
+      Number(fleetAccount ? fleetAccount[1] : 0) !== {int(expected_acct)}) {{
+    return JSON.stringify({{ok: false, error: 'enterprise_account_or_surface_mismatch'}});
+  }}
+"""
+    js = "(async () => {\n" + guard + source + f"\n  return JSON.stringify(await ZF_ENTERPRISE.{method}({payload}));\n}})()"
     # A transport failure can occur after a remote mutation has succeeded.
     # Never replay an Enterprise call automatically in that ambiguous case.
     raw = ab_eval(js, timeout=timeout, use_stdin=True, retries=0)
@@ -125,6 +138,7 @@ def enterprise_quota(accts: list[int] | None = None) -> list[dict[str, Any]]:
         "taskCounts": dict(report.get("taskCounts") or {}),
         "taskCount": int(report.get("taskCount") or 0),
         "models": list(report.get("models") or []),
+        "modelsVerified": bool(report.get("modelsVerified")),
         "projectCount": int(report.get("projectCount") or 0),
         "error": report.get("error"),
     }]
@@ -132,7 +146,7 @@ def enterprise_quota(accts: list[int] | None = None) -> list[dict[str, Any]]:
 
 def enterprise_list_convs(acct: int, limit: int = 20) -> dict[str, Any]:
     """List sanitized Enterprise tasks for one attached account."""
-    listed = invoke("listTasks", {"pageSize": max(1, min(50, int(limit))), "limit": int(limit), "singlePage": True}, timeout=60)
+    listed = invoke("listTasks", {"pageSize": max(1, min(50, int(limit))), "limit": int(limit), "singlePage": True}, timeout=60, expected_acct=acct)
     if not isinstance(listed, dict):
         return {"ok": False, "surface": SURFACE_ENTERPRISE, "acct": int(acct), "count": 0, "convs": []}
     convs = []
@@ -162,7 +176,7 @@ def scan_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in items:
         task_id = str(item.get("convId") or "")
-        got = invoke("getTask", {"taskId": task_id, "agentId": str(item.get("agentId") or "")}, timeout=45)
+        got = invoke("getTask", {"taskId": task_id, "agentId": str(item.get("agentId") or "")}, timeout=45, expected_acct=int(item["acct"]))
         mapped: dict[str, Any] = {}
         err = None
         status = 0
@@ -321,9 +335,9 @@ def enterprise_new_worker(
         "title": prompt[:80] or "Fleet task",
         "model": use_model,
         "effort": use_effort,
-        "approvalMode": approval or "AUTO",
+        "approvalMode": approval or "ASK",
         "agentId": "",
-    }, timeout=90)
+    }, timeout=90, expected_acct=acct)
     if not isinstance(created, dict) or not created.get("ok") or not created.get("taskId"):
         return {
             "ok": False,
@@ -385,10 +399,10 @@ def enterprise_followup(
         "title": (text or "Fleet follow-up")[:80],
         "model": use_model,
         "effort": use_effort,
-        "approvalMode": approval or "AUTO",
+        "approvalMode": approval or "ASK",
         "agentId": str(target.get("agentId") or ""),
         "parentTaskId": parent,
-    }, timeout=90)
+    }, timeout=90, expected_acct=acct)
     if not isinstance(created, dict) or not created.get("ok") or not created.get("taskId"):
         return {
             "ok": False,
@@ -455,7 +469,7 @@ def _mutate(method: str, target: dict[str, Any], *, action: str, summary: str, a
 
     acct = int(target["acct"])
     task_id = str(target.get("convId") or "")
-    res = invoke(method, {"taskId": task_id, "agentId": str(target.get("agentId") or "")}, timeout=45)
+    res = invoke(method, {"taskId": task_id, "agentId": str(target.get("agentId") or "")}, timeout=45, expected_acct=acct)
     if not isinstance(res, dict):
         return {"ok": False, "name": target.get("name"), "acct": acct, "convId": task_id, "error": "bad_response"}
     res["name"] = target.get("name")
@@ -487,7 +501,7 @@ def resume_task(target: dict[str, Any], *, actor: str = "cli") -> dict[str, Any]
 
 def delete_task(acct: int, task_id: str, agent_id: str = "") -> dict[str, Any]:
     """Delete one Enterprise task. A Business role may receive ``PERMISSION_DENIED``."""
-    res = invoke("deleteTask", {"taskId": str(task_id), "agentId": agent_id}, timeout=45)
+    res = invoke("deleteTask", {"taskId": str(task_id), "agentId": agent_id}, timeout=45, expected_acct=acct)
     if not isinstance(res, dict):
         return {"ok": False, "acct": int(acct), "convId": str(task_id), "error": "bad_response"}
     res["acct"] = int(acct)
