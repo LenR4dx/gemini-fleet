@@ -51,7 +51,7 @@ const ZF_ENTERPRISE = (() => {
       if (typeof raw !== 'string' || !raw) continue;
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.fpaHost === 'string' && parsed.fpaHost.indexOf('https://') === 0) {
+        if (parsed && parsed.fpaHost === 'https://discoveryengine.clients6.google.com') {
           return parsed;
         }
       } catch (_) {}
@@ -393,16 +393,8 @@ const ZF_ENTERPRISE = (() => {
     let agentId = String(o.agentId || '');
     if (!agentId) agentId = await discoverAgentId();
     if (!agentId) return { ok: false, error: 'agent_unavailable' };
-    let task = buildTaskPayload(o);
-    let res = await widgetRpc('widgetCreateTask', { agentId, task });
-    if (!res.ok && /model/i.test(String(res.error || '')) && task.spec.modelConfig.model && task.spec.modelConfig.model.indexOf('publishers/') === 0) {
-      task.spec.modelConfig.model = task.spec.modelConfig.model.split('/').pop();
-      res = await widgetRpc('widgetCreateTask', { agentId, task });
-    }
-    if (!res.ok && /parent/i.test(String(res.error || '')) && task.parentTaskId) {
-      delete task.parentTaskId;
-      res = await widgetRpc('widgetCreateTask', { agentId, task });
-    }
+    const task = buildTaskPayload(o);
+    const res = await widgetRpc('widgetCreateTask', { agentId, task });
     let created = null;
     if (res.ok && res.body) {
       if (res.body.task && res.body.task.id) created = res.body.task;

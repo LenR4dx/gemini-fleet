@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 SURFACE_CONSUMER = "consumer"
 SURFACE_ENTERPRISE = "enterprise"
@@ -45,20 +46,23 @@ class FleetUrl:
 def parse_fleet_url(url: str | None) -> FleetUrl:
     """Classify a browser URL as consumer, enterprise, or unrelated."""
     raw = str(url or "").strip()
-    sorry = "/sorry" in raw
-    origin = ""
-    for candidate in ALLOWED_ORIGINS:
-        if raw.startswith(candidate):
-            origin = candidate
-            break
+    try:
+        parts = urlsplit(raw)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if parts.username is not None or parts.password is not None or origin not in ALLOWED_ORIGINS:
+            origin = ""
+        path = parts.path
+    except ValueError:
+        origin, path = "", ""
+    sorry = "/sorry" in path
     if not origin:
         return FleetUrl("", "", None, None, None, sorry)
     surface = SURFACE_ENTERPRISE if origin in ENTERPRISE_ORIGINS else SURFACE_CONSUMER
-    acct_m = _AUTHUSER_RE.search(raw)
+    acct_m = _AUTHUSER_RE.search(path)
     acct = int(acct_m.group(1)) if acct_m else (0 if surface == SURFACE_ENTERPRISE else None)
-    cid_m = _CID_RE.search(raw)
-    task_m = _TASK_RE.search(raw) if surface == SURFACE_ENTERPRISE else None
-    conv_m = _CONSUMER_CONV_RE.search(raw) if surface == SURFACE_CONSUMER else None
+    cid_m = _CID_RE.search(path)
+    task_m = _TASK_RE.search(path) if surface == SURFACE_ENTERPRISE else None
+    conv_m = _CONSUMER_CONV_RE.search(path) if surface == SURFACE_CONSUMER else None
     task_id = None
     if task_m:
         task_id = task_m.group(1)

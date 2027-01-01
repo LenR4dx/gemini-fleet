@@ -85,7 +85,9 @@ def invoke(method: str, arg: Any = None, *, timeout: int = 60) -> Any:
     payload = "undefined" if arg is None else json.dumps(arg)
     source = _JS_PATH.read_text(encoding="utf-8")
     js = "(async () => {\n" + source + f"\n  return JSON.stringify(await ZF_ENTERPRISE.{method}({payload}));\n}})()"
-    raw = ab_eval(js, timeout=timeout, use_stdin=True)
+    # A transport failure can occur after a remote mutation has succeeded.
+    # Never replay an Enterprise call automatically in that ambiguous case.
+    raw = ab_eval(js, timeout=timeout, use_stdin=True, retries=0)
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -414,13 +416,16 @@ def enterprise_followup(
         save_sessions_raw(entries)
         st = load_state()
         convs = st.setdefault("convs", {})
-        prev = convs.pop(old_key, None) or convs.pop(f"{acct}:{parent}", {}) or {}
+        prev = convs.get(old_key) or convs.get(f"{acct}:{parent}", {}) or {}
         if not isinstance(prev, dict):
             prev = {}
+        else:
+            prev = dict(prev)
         prev.update({
             "name": name or prev.get("name"),
             "acct": acct,
             "convId": task_id,
+            "parentTaskId": parent,
             "project": proj or prev.get("project"),
             "surface": SURFACE_ENTERPRISE,
             "agentId": agent_id,

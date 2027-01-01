@@ -94,6 +94,37 @@ def _sapisid_part(label: str, cookie: str, ts: int, origin: str) -> str:
 
 
 class SurfaceRoutingTests(unittest.TestCase):
+    def test_failed_followup_is_not_replayed_without_parent(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", """
+  window.WIZ_global_data = {mUhl2b: 'AIzaSyntheticTestKey1234567890123',
+    GuDyCc: JSON.stringify({fpaHost: 'https://attacker.example'})};
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({url, body: JSON.parse(opts.body)});
+    return {ok: false, status: 400, text: async () => JSON.stringify({error: {message: 'parent invalid'}})};
+  };
+  const result = await api.createTask({agentId: 'agent', parentTaskId: '42', prompt: 'test'});
+  return {calls, result};
+""")
+        self.assertFalse(out["result"]["ok"])
+        self.assertEqual(len(out["calls"]), 1)
+        self.assertEqual(out["calls"][0]["body"]["task"]["parentTaskId"], "42")
+        self.assertTrue(out["calls"][0]["url"].startswith("https://discoveryengine.clients6.google.com/"))
+
+    def test_rejects_origin_spoofing_and_url_metadata(self) -> None:
+        for url in (
+            "https://gemini.google.com.attacker.example/app",
+            "https://gemini.google.com@attacker.example/app",
+            "https://gemini.google.com:444/app",
+            "http://gemini.google.com/app",
+            "https://enterprise.gemini.google.com.evil.example/cid/" + SYN_CID,
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_fleet_url(url))
+        info = parse_fleet_url("https://gemini.google.com/app?next=/u/2/app/deadbeef")
+        self.assertIsNone(info.acct)
+        self.assertIsNone(info.task_id)
+
     def test_parse_enterprise_and_consumer_urls(self) -> None:
         ent = (
             "https://enterprise.gemini.google.com/u/2/cid/"
@@ -325,7 +356,8 @@ class EnterpriseClientTests(unittest.TestCase):
     def test_enterprise_quota_does_not_emit_consumer_usage_query(self) -> None:
         captured: list[str] = []
 
-        def fake_eval(js: str, timeout: int = 60, use_stdin: bool = False) -> dict:
+        def fake_eval(js: str, timeout: int = 60, use_stdin: bool = False, retries: int = 2) -> dict:
+            self.assertEqual(retries, 0)
             captured.append(js)
             return {
                 "ok": True,
