@@ -493,8 +493,8 @@ class ResourcesAndColabTests(unittest.TestCase):
         self.assertEqual(by_acct[1]["plan"], "TIER1 (plan unknown)")
         self.assertIsNone(by_acct[1]["maxWorkers"])
 
-        self.assertTrue(by_acct[2]["isUltra"])
-        self.assertEqual(by_acct[2]["plan"], "AI Ultra")
+        self.assertIsNone(by_acct[2]["isUltra"])
+        self.assertEqual(by_acct[2]["plan"], "TIER2 (plan unknown)")
         self.assertIsNone(by_acct[2]["maxWorkers"])
         self.assertEqual(by_acct[2]["pct5h"], 25.0)
         self.assertEqual(by_acct[2]["pctWeekly"], 50.0)

@@ -70,17 +70,14 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                         is_tier1 = bool(item.get("isTier1ConsumerAccount"))
                         is_plus = bool(item.get("isTierNeonConsumerAccount"))
                         pools = item.get("pools") or []
-                        is_ultra = (
-                            tier_u == "TIER2"
-                            or "ultra" in tier.lower()
-                            or is_tier2
-                        ) and not is_dasher
-                        if is_ultra:
-                            plan = "AI Ultra"
-                        elif item.get("surface") == "enterprise":
+                        # Tier codes are signals, not proof of the actual subscription.
+                        is_ultra = False if is_dasher or tier_u == "TIER0" else None
+                        if item.get("surface") == "enterprise":
                             plan = "Enterprise"
                         elif is_dasher:
                             plan = "Workspace"
+                        elif tier_u == "TIER2" or is_tier2:
+                            plan = "TIER2 (plan unknown)"
                         elif tier_u == "TIER1" or is_tier1:
                             plan = "TIER1 (plan unknown)"
                         elif is_plus:
@@ -122,7 +119,7 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                 "acct": a,
                 "email": None,
                 "plan": "Unknown (cached sessions)",
-                "isUltra": False,
+                "isUltra": None,
                 "trackedWorkers": cnt,
                 "maxWorkers": None,
             }
