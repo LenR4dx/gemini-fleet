@@ -26,6 +26,7 @@ class BrowserOriginGuardTests(unittest.TestCase):
             self.skipTest("node is not installed")
         script = r"""
 global.crypto = require('crypto').webcrypto;
+global.location = {origin: 'https://gemini.google.com', pathname: '/u/0/app'};
 global.window = {__zedGqlXsrf: {0: {tok: 'synthetic', ts: Date.now()}}, WIZ_global_data: {}};
 global.sessionStorage = {getItem: () => null, setItem: () => {}};
 let calls = 0;
@@ -39,6 +40,21 @@ fn({acct:0,text:'test',model:'auto',effort:'low'}).then(r => process.stdout.writ
         self.assertEqual(out["calls"], 1)
         self.assertEqual(out["r"]["status"], 403)
         self.assertFalse(out["r"]["ok"])
+
+    def test_consumer_helpers_refuse_wrong_surface_before_network(self) -> None:
+        from gemini_fleet.js_snippets import ACCOUNT_CTX_HELPER_JS, GQL_HELPER_JS, SCOTTY_UPLOAD_HELPER_JS
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        script = """
+global.location = {origin: 'https://enterprise.gemini.google.com', pathname: '/cid/test'};
+global.fetch = () => { throw new Error('network should not run'); };
+try { new Function(process.env.FLEET_HELPER)(); process.exit(2); }
+catch (e) { if (e.message !== 'consumer_surface_required') process.exit(3); }
+"""
+        for helper in (GQL_HELPER_JS, ACCOUNT_CTX_HELPER_JS, SCOTTY_UPLOAD_HELPER_JS):
+            with self.subTest(helper=helper[:50]):
+                subprocess.run(["node", "-e", script], env={**os.environ, "FLEET_HELPER": helper},
+                               capture_output=True, text=True, check=True)
 
     def test_ab_eval_reports_ambiguous_empty_or_invalid_output_without_retry(self) -> None:
         with mock.patch.object(browser, "assert_session_daemon_alive"), \

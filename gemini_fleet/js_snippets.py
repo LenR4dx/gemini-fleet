@@ -18,6 +18,9 @@ DEFAULT_GQL_SIGS = {
 }
 
 GQL_HELPER_JS = r"""
+  if (location.origin !== 'https://gemini.google.com' || /^\/sorry(?:\/|$)/.test(location.pathname)) {
+    throw new Error('consumer_surface_required');
+  }
   window.__zedGqlXsrf = window.__zedGqlXsrf || {};
   window.__zedGqlSigs = window.__zedGqlSigs || (() => {
     try {
@@ -333,6 +336,9 @@ GQL_HELPER_JS = r"""
 """
 
 ACCOUNT_CTX_HELPER_JS = r"""
+  if (location.origin !== 'https://gemini.google.com' || /^\/sorry(?:\/|$)/.test(location.pathname)) {
+    throw new Error('consumer_surface_required');
+  }
   window.__zedAcctCtx = window.__zedAcctCtx || (() => {
     try {
       const raw = sessionStorage.getItem('__zedAcctCtxCache_v1');
@@ -429,6 +435,9 @@ ACCOUNT_CTX_HELPER_JS = r"""
 """
 
 SCOTTY_UPLOAD_HELPER_JS = r"""
+  if (location.origin !== 'https://gemini.google.com' || /^\/sorry(?:\/|$)/.test(location.pathname)) {
+    throw new Error('consumer_surface_required');
+  }
   window.__zedScottyCfg = window.__zedScottyCfg || {};
   async function getScottyConfig(acct, force = false) {
     const cached = window.__zedScottyCfg[acct];
