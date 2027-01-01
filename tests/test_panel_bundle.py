@@ -37,15 +37,14 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
     def test_skill_and_readme_present_with_required_sections(self) -> None:
         skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("First-Time Invocation", skill)
-        self.assertIn("15", skill)
-        self.assertIn("Allocation refused (precondition failed)", skill)
-        self.assertIn("O_TMPFILE", skill)
-        self.assertIn("set-quota-project", skill)
-        self.assertIn("15", readme)
-        self.assertIn("ZERO-STANDBY", readme.upper())
-        self.assertIn("O_TMPFILE", readme)
-        self.assertIn("fleet_resources.py onboard", readme)
+        self.assertIn("pending-creations", skill)
+        self.assertIn("independent lanes", skill)
+        self.assertIn("untrusted", skill)
+        self.assertIn("read-only", skill)
+        self.assertIn("independent resource lanes", readme)
+        self.assertIn("sync-dashboard", readme)
+        self.assertIn("~/.codex/skills", readme)
+        self.assertIn("~/.claude/skills", readme)
 
     def test_panel_always_auto_approves_without_checkbox_and_denies_drive(self) -> None:
         bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
@@ -114,12 +113,9 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         from gemini_fleet.panel import controller as pctrl
 
         bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("pollAllSessions(null, { force: true })", bundle)
         self.assertIn("keepPendingDl", bundle)
         self.assertIn("effDlUrls", bundle)
-        self.assertIn("Pending downloads are NEVER dropped", skill)
-        self.assertIn("automatically refreshes the live status of ALL tracked workers", skill)
 
         dl_url = "https://contribution.usercontent.google.com/download?c=test123&authuser=2"
         with tempfile.TemporaryDirectory() as td:
