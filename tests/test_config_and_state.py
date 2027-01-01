@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import tempfile
 import unittest
@@ -355,8 +356,14 @@ class ConfigAndStateTests(unittest.TestCase):
                 ):
                     r2 = drain_webui_launch_queue(project="zed", queue_dir=qdir)
                     self.assertEqual(r2["launched"], 0)
-                    self.assertEqual(r2["reason"], "quota_1095")
+                    self.assertEqual(r2["reason"], "reconciliation_required")
                     self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+                # Simulate explicit reconciliation before testing an independent bot-gate case.
+                for path in qdir.glob("*.json"):
+                    job = json.loads(path.read_text())
+                    job.pop("dispatchState", None)
+                    path.write_text(json.dumps(job))
 
                 # 3. Bot-gate block -> raises HUB_GATE_BLOCKED and stays queued
                 with mock.patch.object(
@@ -368,6 +375,25 @@ class ConfigAndStateTests(unittest.TestCase):
                         drain_webui_launch_queue(project="zed", queue_dir=qdir)
                     self.assertIn("HUB_GATE_BLOCKED", str(ctx.exception))
                     self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+    def test_queue_crash_is_not_automatically_replayed(self) -> None:
+        from gemini_fleet.backend import dispatch as gf_disp
+        with tempfile.TemporaryDirectory() as td:
+            qdir = pathlib.Path(td) / "queue"
+            enqueue_webui_launch("zed", [{"text": "test"}], queue_dir=qdir)
+            with mock.patch.object(gf_disp, "load_sessions_raw", return_value=[]), \
+                 mock.patch.object(gf_disp, "peek_webui_launch_pacer", return_value={"ready": True, "byAcct": {}}), \
+                 mock.patch.object(gf_disp, "backend_claim_and_start", side_effect=RuntimeError("lost connection")):
+                with self.assertRaisesRegex(RuntimeError, "lost connection"):
+                    drain_webui_launch_queue(project="zed", queue_dir=qdir)
+            with mock.patch.object(gf_disp, "load_sessions_raw", return_value=[]), \
+                 mock.patch.object(gf_disp, "peek_webui_launch_pacer", return_value={"ready": True, "byAcct": {}}), \
+                 mock.patch.object(gf_disp, "backend_claim_and_start") as launch:
+                result = drain_webui_launch_queue(project="zed", queue_dir=qdir)
+            launch.assert_not_called()
+            self.assertEqual(result["reason"], "reconciliation_required")
+            self.assertEqual(result["pending"], 1)
+
 
     def test_sorry_503_and_scotty_guards_in_js_and_rpc(self) -> None:
         from gemini_fleet import js_snippets as gf_js

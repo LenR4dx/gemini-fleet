@@ -6,6 +6,8 @@ Mixed Consumer and Enterprise routing and stable account identity are not yet ve
 
 Resource lanes are independent. Use `python3 fleet_resources.py lane` to inspect settings and `python3 fleet_resources.py lane pi-oauth disable` or `python3 fleet_resources.py lane pi-api-key disable` to persistently disable optional lanes. AGY does not require Pi or an API key. The Colab reaper only stops sessions recorded as Fleet-provisioned; older sessions without an ownership record are preserved. Enterprise requests default to `ASK`, and the watcher does not automatically approve Enterprise requests.
 
+Queued Web launches are marked in flight before submission. If submission or the process fails ambiguously, the item remains pending with `reconciliation_required` and is not retried automatically. Automated reconciliation and a recovery command are not yet implemented; inspect the target account and task before taking any further action.
+
 Multi-account, multi-resource Google AI Ultra coding & compute fleet orchestrator with a **Single-Tab Dark Telemetry Dashboard**, **100% zero-tab direct GraphQL / `batchexecute` control**, **simultaneous multi-lane LLM dispatch**, and a **strict zero-standby Google Colab High-Mem compute farm**.
 
 ---

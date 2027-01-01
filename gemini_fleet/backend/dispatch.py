@@ -442,6 +442,7 @@ def list_queued_webui_launches(
             "model": data.get("model"),
             "effort": data.get("effort"),
             "enqueuedTs": data.get("enqueuedTs"),
+            "dispatchState": data.get("dispatchState", "pending"),
             "promptHead": str(data.get("text") or "")[:100],
         })
     return out
@@ -576,6 +577,11 @@ def drain_webui_launch_queue(
                 archived_count += 1
                 continue
 
+            if spec.get("dispatchState") == "in_flight":
+                deferred.append({"file": jf.name, "project": item_proj, "acct": spec.get("acct"),
+                                 "reason": "reconciliation_required"})
+                continue
+
             cand_acct, is_ready = _resolve_queued_job_target_acct(spec, launched_accts, now_fn)
             if not is_ready:
                 deferred.append({"file": jf.name, "project": item_proj, "acct": cand_acct, "reason": "per_acct_pacer_cooldown"})
@@ -591,6 +597,12 @@ def drain_webui_launch_queue(
                 "excludeAccts": spec.get("excludeAccts") or [],
                 "failoverMeta": spec.get("failoverMeta"),
             }
+            # Persist before launching: a crash or transport error may leave a remote task running.
+            # On restart this item must be reconciled instead of automatically submitted again.
+            spec["dispatchState"] = "in_flight"
+            spec["dispatchAcct"] = req.get("acct")
+            spec["dispatchStartedTs"] = int(now_fn())
+            atomic_write_json(jf, spec)
             res = backend_claim_and_start(
                 item_proj,
                 [req],
@@ -603,6 +615,13 @@ def drain_webui_launch_queue(
                 raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': first.get('blocked') or first.get('send'), 'file': jf.name})}")
             retryable, reason = _is_retryable_queue_result(first)
             if retryable:
+                if reason in ("no_unnamed_free_worker_available", "already_running_on_backend", "skipped_1095") or reason.startswith("SLOT_ALREADY_LEASED"):
+                    spec.pop("dispatchState", None)
+                    spec.pop("dispatchAcct", None)
+                    spec.pop("dispatchStartedTs", None)
+                    atomic_write_json(jf, spec)
+                else:
+                    reason = "reconciliation_required"
                 deferred.append({"file": jf.name, "project": item_proj, "acct": req.get("acct"), "reason": reason, "result": first})
                 print(
                     f"WEBUI_LAUNCH_QUEUE_DEFERRED file={jf.name} project={item_proj} "
