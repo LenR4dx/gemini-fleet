@@ -438,10 +438,26 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
   if (location.origin !== 'https://gemini.google.com' || /^\/sorry(?:\/|$)/.test(location.pathname)) {
     throw new Error('consumer_surface_required');
   }
+  function validateScottyUrl(value, acct = null) {
+    let url;
+    try { url = new URL(value); } catch (_) { throw new Error('untrusted_upload_url'); }
+    if (url.protocol !== 'https:' || url.hostname !== 'push.clients6.google.com' ||
+        url.port || url.username || url.password || url.hash || !/^\/upload\/?$/.test(url.pathname)) {
+      throw new Error('untrusted_upload_url');
+    }
+    const auth = url.searchParams.getAll('authuser');
+    if (auth.length > 1 || (auth.length && acct !== null && auth[0] !== String(acct))) {
+      throw new Error('upload_identity_mismatch');
+    }
+    return url;
+  }
   window.__zedScottyCfg = window.__zedScottyCfg || {};
   async function getScottyConfig(acct, force = false) {
     const cached = window.__zedScottyCfg[acct];
-    if (!force && cached?.feed && (Date.now() - cached.ts) < 3600000) return cached;
+    if (!force && cached?.feed && (Date.now() - cached.ts) < 3600000) {
+      validateScottyUrl(cached.uploadUrl, acct);
+      return cached;
+    }
     let feed = null, privacyContext = null, uploadUrl = null;
     if (acct === 0 && !force && window.WIZ_global_data?.qKIAYe) {
       feed = window.WIZ_global_data.qKIAYe;
@@ -471,16 +487,15 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
       uploadUrl = mUrl ? mUrl[1].replace(/\\u002F/gi, '/') : 'https://push.clients6.google.com/upload/';
     }
     if (!feed) throw new Error(`missing_scotty_feed_u${acct}`);
-    if (!/^https:\/\//i.test(uploadUrl)) uploadUrl = 'https://push.clients6.google.com/upload/';
-    if (acct > 0 && !/[?&]authuser=/i.test(uploadUrl)) {
-      uploadUrl += (uploadUrl.includes('?') ? '&' : '?') + `authuser=${acct}`;
-    }
+    const parsedUpload = validateScottyUrl(uploadUrl, acct);
+    if (!parsedUpload.searchParams.has('authuser')) parsedUpload.searchParams.set('authuser', String(acct));
+    uploadUrl = parsedUpload.href;
     const cfg = { acct, feed, privacyContext, tenant: 'bard-storage', uploadUrl, ts: Date.now() };
     window.__zedScottyCfg[acct] = cfg;
     return cfg;
   }
 
-  async function scottyStartSession({ acct, totalBytes, mimeType }) {
+  async function scottyStartSession({ acct, totalBytes, mimeType, requireSessionUrl = false }) {
     const cfg = await getScottyConfig(acct, false);
     const headers = {
       'X-Goog-Upload-Command': 'start',
@@ -507,11 +522,15 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
     if (!resp.ok) {
       return { ok: false, status: resp.status, body: (await resp.text()).slice(0, 400) };
     }
-    const sessionUrl = resp.headers.get('X-Goog-Upload-URL') || resp.headers.get('Location') || cfg.uploadUrl;
+    let sessionUrl = resp.headers.get('X-Goog-Upload-URL') || resp.headers.get('Location');
+    if (!sessionUrl && requireSessionUrl) return { ok: false, error: 'upload_session_url_missing' };
+    sessionUrl = sessionUrl || cfg.uploadUrl;
+    validateScottyUrl(sessionUrl, acct);
     return { ok: true, status: resp.status, sessionUrl };
   }
 
   async function scottyUploadChunk({ sessionUrl, offset, b64Chunk, isFinal }) {
+    validateScottyUrl(sessionUrl);
     const bin = atob(b64Chunk);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);

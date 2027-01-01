@@ -61,6 +61,42 @@ class IdentityDispatchTests(unittest.TestCase):
         self.assertTrue(state.slot_has_active_lease(state.load_sessions_raw()[0], now=10**12))
         self.assertEqual(state.list_free_slots(acct=1), [])
 
+    def test_failed_attachment_does_not_submit_worker_or_hold_reservation(self) -> None:
+        with mock.patch.object(account_dispatch, "refresh_identity_inventory", return_value={"accounts": [self.account]}), \
+             mock.patch.object(account_dispatch, "scoped_eval") as send, \
+             mock.patch.object(dispatch, "reserve_webui_launch_slot"), \
+             mock.patch("gemini_fleet.account_upload.identity_upload_attachment", side_effect=RuntimeError("upload failed")):
+            result = account_dispatch.identity_new_worker(1, "test", name="worker", attachments=["file.txt"])
+        self.assertEqual(result["error"], "attachment_or_preparation_failed")
+        send.assert_not_called()
+        self.assertEqual(account_dispatch.list_pending_creations(), [])
+        self.assertNotIn("pendingOperation", state.load_sessions_raw()[0])
+
+    def test_attachment_spec_goes_only_to_bound_account(self) -> None:
+        attachment = {"name": "test.txt", "blob": {"blobId": "test-blob"}}
+        with mock.patch.object(account_dispatch, "refresh_identity_inventory", return_value={"accounts": [self.account]}), \
+             mock.patch.object(dispatch, "reserve_webui_launch_slot"), \
+             mock.patch("gemini_fleet.account_upload.identity_upload_attachment", return_value=attachment) as upload, \
+             mock.patch.object(account_dispatch, "scoped_eval", return_value={"send": {"ok": True, "convId": "abc"}, "verify": {}}) as send:
+            result = account_dispatch.identity_new_worker(1, "test", name="worker", attachments=["test.txt"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(upload.call_args.args[0], self.account["accountKey"])
+        self.assertEqual(send.call_args.args[0], self.account["accountKey"])
+        self.assertIn('"blobId": "test-blob"', send.call_args.args[1])
+
+    def test_failed_followup_upload_preserves_existing_conversation(self) -> None:
+        account_dispatch._register_created(self.account, "worker", "abc123", "", "test", "Neon", "high", "demo", "old")
+        target = state.load_tracked_conversations()[0]
+        with mock.patch.object(account_tasks, "identity_scan", return_value=[{"candState": [2], "respId": "old"}]), \
+             mock.patch("gemini_fleet.identities.identity_target_snapshot", return_value=[]), \
+             mock.patch("gemini_fleet.account_upload.identity_upload_attachment", side_effect=RuntimeError("upload failed")), \
+             mock.patch.object(account_dispatch, "scoped_eval") as send:
+            result = account_dispatch.identity_followup(target, "test", project="demo", attachments=["test.txt"])
+        self.assertEqual(result["error"], "attachment_or_preparation_failed")
+        send.assert_not_called()
+        self.assertEqual(state.load_sessions_raw()[0]["convId"], "abc123")
+        self.assertEqual(account_dispatch.list_pending_creations(), [])
+
     def test_simultaneous_same_name_reservation_has_one_winner(self) -> None:
         def reserve(_):
             try:

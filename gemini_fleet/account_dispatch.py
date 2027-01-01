@@ -181,8 +181,6 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
     """Create once on the selected stable identity; quarantine ambiguous outcomes."""
     if not str(prompt or "").strip():
         raise ValueError("empty_prompt")
-    if attachments:
-        raise RuntimeError("identity_bound_upload_not_implemented")
     if not register:
         raise RuntimeError("identity_bound_registration_required")
     _ = force  # Cannot override an active name or an ambiguous prior creation.
@@ -190,17 +188,23 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
     prompt = ensure_project_header(prompt, project)
     inventory = refresh_identity_inventory(include_targets=True)
     account = account_for_slot(inventory["accounts"], int(slot))
+    if attachments and account["surface"] != "consumer":
+        raise RuntimeError("ENTERPRISE_UPLOAD_UNSUPPORTED")
     worker_name = name or f"u{int(slot)}_{uuid.uuid4().hex[:10]}"
     use_model, use_effort = model or DEFAULT_MODEL, effort or DEFAULT_EFFORT
     operation_id = _begin_creation(account, worker_name, project, lease_token)
+    submission_started = False
     try:
         if account["surface"] == "consumer":
             from .backend.dispatch import reserve_webui_launch_slot
+            from .account_upload import identity_upload_attachment
             reserve_webui_launch_slot(acct=int(slot), label=f"new-worker:u/{int(slot)}:{worker_name}")
+            uploaded = [identity_upload_attachment(account["accountKey"], path, targets=inventory.get("_targets"))
+                        for path in (attachments or [])]
             expression = f'''(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{acct: fleetAccountIndex, convId: null, text: {json.dumps(prompt)},
-    model: {json.dumps(use_model)}, effort: {json.dumps(use_effort)}, isConfirmation: false, attachments: [], forceFreshXsrf: true}});
+    model: {json.dumps(use_model)}, effort: {json.dumps(use_effort)}, isConfirmation: false, attachments: {json.dumps(uploaded)}, forceFreshXsrf: true}});
   let verify = null;
   if (send.ok && send.convId) {{
     try {{
@@ -218,6 +222,7 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
             options = {"prompt": prompt, "title": prompt[:80] or "Fleet task", "model": use_model,
                        "effort": use_effort, "approvalMode": approval or "ASK"}
             expression = "(async () => {\n" + source + "\nreturn await ZF_ENTERPRISE.createTask(" + json.dumps(options) + ");\n})()"
+        submission_started = True
         result = scoped_eval(account["accountKey"], expression, timeout=90, targets=inventory.get("_targets"))
         send = result.get("send") if account["surface"] == "consumer" and isinstance(result, dict) else result
         verify = result.get("verify") if account["surface"] == "consumer" and isinstance(result, dict) else None
@@ -237,8 +242,8 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
     except Exception as exc:
         safe = {"account_target_unavailable", "account_target_ambiguous", "account_identity_mismatch",
                 "identity_registry_unavailable", "account_identity_unavailable"}
-        code = str(exc) if isinstance(exc, RuntimeError) and str(exc) in safe else "creation_outcome_unknown"
-        _mark_creation(operation_id, "failed" if code in safe else "unknown", task_id=locals().get("task_id"), error=code)
+        code = str(exc) if isinstance(exc, RuntimeError) and str(exc) in safe else ("attachment_or_preparation_failed" if not submission_started else "creation_outcome_unknown")
+        _mark_creation(operation_id, "failed" if code in safe or not submission_started else "unknown", task_id=locals().get("task_id"), error=code)
         return {"ok": False, "name": worker_name, "acct": int(slot), "surface": account["surface"],
                 "operationId": operation_id, "error": code}
 
@@ -252,8 +257,8 @@ def identity_followup(target: dict[str, Any], text: str, *, model: str | None = 
     base = {"name": target.get("name"), "acct": target.get("acct"), "convId": target.get("convId"), "surface": target.get("surface")}
     if not target.get("accountKey") or target.get("surface") not in ("consumer", "enterprise") or not target.get("convId"):
         return {**base, "ok": False, "error": "account_identity_unbound"}
-    if attachments:
-        return {**base, "ok": False, "error": "identity_bound_upload_not_implemented"}
+    if attachments and target.get("surface") != "consumer":
+        return {**base, "ok": False, "error": "ENTERPRISE_UPLOAD_UNSUPPORTED"}
     if not str(text or "").strip():
         return {**base, "ok": False, "error": "empty_prompt"}
     project = sanitize_project_name(project) or sanitize_project_name(target.get("project"))
@@ -272,12 +277,18 @@ def identity_followup(target: dict[str, Any], text: str, *, model: str | None = 
         return {**base, "ok": False, "error": str(exc)}
     use_model, use_effort = model or DEFAULT_MODEL, effort or DEFAULT_EFFORT
     parent, surface = str(target["convId"]), str(target["surface"])
+    submission_started = False
     try:
         if surface == "consumer":
+            from .account_upload import identity_upload_attachment
+            from .identities import identity_target_snapshot
+            upload_targets = identity_target_snapshot() if attachments else None
+            uploaded = [identity_upload_attachment(str(target["accountKey"]), path, targets=upload_targets)
+                        for path in (attachments or [])]
             expression = f'''(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{acct:fleetAccountIndex, convId:{json.dumps(parent)}, text:{json.dumps(text)},
-    model:{json.dumps(use_model)}, effort:{json.dumps(use_effort)}, isConfirmation:false, attachments:[], forceFreshXsrf:true}});
+    model:{json.dumps(use_model)}, effort:{json.dumps(use_effort)}, isConfirmation:false, attachments:{json.dumps(uploaded)}, forceFreshXsrf:true}});
   let verify = null;
   if (send.ok) {{
     try {{
@@ -298,6 +309,7 @@ def identity_followup(target: dict[str, Any], text: str, *, model: str | None = 
                 "if (!created.ok || !created.taskId) return {created};\n" + \
                 "const check = await ZF_ENTERPRISE.getTask({taskId:created.taskId,agentId:created.agentId});\n" + \
                 "return {created, contextVerified:!!(check.ok && check.task && check.task.parentTaskId === " + json.dumps(parent) + ")};\n})()"
+        submission_started = True
         raw = scoped_eval(str(target["accountKey"]), expression, timeout=90)
         if not isinstance(raw, dict):
             _mark_creation(operation_id, "unknown", error="followup_outcome_unknown")
@@ -323,6 +335,6 @@ def identity_followup(target: dict[str, Any], text: str, *, model: str | None = 
     except Exception as exc:
         safe = {"account_target_unavailable", "account_target_ambiguous", "account_identity_mismatch",
                 "identity_registry_unavailable", "account_identity_unavailable"}
-        code = str(exc) if isinstance(exc, RuntimeError) and str(exc) in safe else "followup_outcome_unknown"
-        _mark_creation(operation_id, "failed" if code in safe else "unknown", task_id=locals().get("successor"), error=code)
+        code = str(exc) if isinstance(exc, RuntimeError) and str(exc) in safe else ("attachment_or_preparation_failed" if not submission_started else "followup_outcome_unknown")
+        _mark_creation(operation_id, "failed" if code in safe or not submission_started else "unknown", task_id=locals().get("successor"), error=code)
         return {**base, "ok": False, "operationId": operation_id, "error": code}

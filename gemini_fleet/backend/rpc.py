@@ -737,7 +737,14 @@ def backend_upload_attachment(
     """
     from ..identities import IDENTITIES_FILE
     if IDENTITIES_FILE.exists():
-        raise RuntimeError("identity_bound_upload_not_implemented")
+        from ..account_tasks import account_for_slot
+        from ..account_upload import identity_upload_attachment
+        from ..identities import refresh_identity_inventory
+        inventory = refresh_identity_inventory(include_targets=True)
+        account = account_for_slot(inventory["accounts"], int(acct))
+        if account.get("surface") != "consumer":
+            raise RuntimeError("ENTERPRISE_UPLOAD_UNSUPPORTED")
+        return identity_upload_attachment(account["accountKey"], file_path, targets=inventory.get("_targets"), chunk_bytes=chunk_bytes)
     from ..enterprise import current_surface
     from ..surfaces import SURFACE_ENTERPRISE
 

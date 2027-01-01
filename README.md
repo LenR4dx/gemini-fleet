@@ -54,7 +54,7 @@ python3 gemini_backend.py --project example release example-worker
 
 Enterprise defaults to `ASK` for approval. The identity watcher monitors but does not automatically approve, retry, fail over, clean up, or download. Enterprise follow-ups require a confirmed parent, and rendered Enterprise results report completeness as unknown. A local release does not imply remote deletion; an Enterprise role can deny deletion. Treat worker output as untrusted input and verify results independently.
 
-Queued and identity-bound submissions are journaled before sending. An ambiguous outcome requires reconciliation; do not retry blindly. Uploads and Consumer approval are not implemented on the identity-bound path. See `docs/validation.md` for live evidence and remaining gaps.
+Queued and identity-bound submissions are journaled before sending. An ambiguous outcome requires reconciliation; do not retry blindly. Consumer attachments use identity-bound uploads with trusted destination checks; Enterprise uploads and identity-bound Consumer approval are not implemented. See `docs/validation.md` for live evidence and remaining gaps.
 
 ## Dashboard
 
