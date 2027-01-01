@@ -97,9 +97,9 @@ GQL_HELPER_JS = r"""
     window.__zedGqlXsrf[acct] = { tok, ts: Date.now() };
     return tok;
   }
-  async function gqlExecuteQuery(acct, opName, variables) {
+  async function gqlExecuteQuery(acct, opName, variables, forceFreshXsrf = false, retryAuth = true) {
     let sig = getGqlSig(opName);
-    let xsrf = await getGqlXsrf(acct, false);
+    let xsrf = await getGqlXsrf(acct, forceFreshXsrf);
     for (let attempt = 0; attempt < 2; attempt++) {
       const resp = await fetch(`/u/${acct}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`, {
         method: 'POST',
@@ -116,7 +116,7 @@ GQL_HELPER_JS = r"""
       if (resp.type === 'opaqueredirect') throw new Error('SORRY_REDIRECT');
       if (resp.status === 429) throw new Error('HTTP_429');
       if (resp.status === 503) throw new Error('HTTP_503');
-      if ((resp.status === 400 || resp.status === 403) && attempt === 0) {
+      if (retryAuth && (resp.status === 400 || resp.status === 403) && attempt === 0) {
         xsrf = await getGqlXsrf(acct, true);
         continue;
       }
@@ -125,7 +125,7 @@ GQL_HELPER_JS = r"""
       try { parsed = JSON.parse(txt.replace(/^\)\]\}'\s*/, '')); } catch (_) {}
       const body = Array.isArray(parsed) ? parsed[0] : parsed;
       const errMsg = JSON.stringify(body?.errors || '');
-      if (attempt === 0 && /persisted|signature|unknown query/i.test(errMsg)) {
+      if (retryAuth && attempt === 0 && /persisted|signature|unknown query/i.test(errMsg)) {
         const fresh = await discoverGqlSig(opName);
         if (fresh && fresh !== sig) { sig = fresh; continue; }
       }
@@ -216,10 +216,10 @@ GQL_HELPER_JS = r"""
     for (const b of out) bin += String.fromCharCode(b);
     return btoa(bin).replace(/=+$/, '');
   }
-  async function gqlSendTaskTurn({ acct, convId, text, model, effort, isConfirmation, attachments }) {
+  async function gqlSendTaskTurn({ acct, convId, text, model, effort, isConfirmation, attachments, forceFreshXsrf = false }) {
     const cfg = resolveModelAndEffort(model, effort);
     let sig = getGqlSig('graphqlSubscriptionChatTransportSubscription');
-    let xsrf = await getGqlXsrf(acct, false);
+    let xsrf = await getGqlXsrf(acct, forceFreshXsrf);
     const metaBin = encodeBardAppMetadataBin(cfg.modeCategoryEnum, cfg.thinkingLevelEnum);
     const queryObj = { text };
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -391,8 +391,8 @@ ACCOUNT_CTX_HELPER_JS = r"""
     return ctx;
   }
 
-  async function batchRpc(acct, rpcid, innerArr, sourcePath) {
-    let ctx = await ensureAcctCtx(acct, false);
+  async function batchRpc(acct, rpcid, innerArr, sourcePath, options = {}) {
+    let ctx = await ensureAcctCtx(acct, !!options.forceFresh);
     if (!ctx?.at) return { status: 0, err: 'no_at', parsed: null, raw: '' };
     const runOnce = async (c) => {
       const sp = sourcePath || `/u/${acct}/app`;
@@ -414,7 +414,7 @@ ACCOUNT_CTX_HELPER_JS = r"""
       return { status: resp.status, text };
     };
     let res = await runOnce(ctx);
-    if (res.status === 400 || res.status === 401 || res.status === 403) {
+    if (options.retryAuth !== false && (res.status === 400 || res.status === 401 || res.status === 403)) {
       ctx = await ensureAcctCtx(acct, true);
       if (ctx?.at) res = await runOnce(ctx);
     }

@@ -696,6 +696,8 @@ def _unclaim_slot_if_empty(acct: int, name: str, *, lease_token: str | None = No
         entries = load_sessions_raw()
         for e in entries:
             if int(e["acct"]) == acct and e["name"] == name and not e.get("convId"):
+                if e.get("pendingOperation"):
+                    continue
                 if lease_token is not None and e.get("leaseToken") and e.get("leaseToken") != lease_token:
                     continue
                 if e.get("prevSlotName"):
@@ -727,6 +729,11 @@ def backend_new_worker(
     approval: str | None = None,
 ) -> dict[str, Any]:
     """Create a brand-new Task worker via direct GraphQL ``executeSubscription`` (zero tabs/popups)."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_dispatch import identity_new_worker
+        return identity_new_worker(int(acct), prompt, name=name, model=model, effort=effort, project=project,
+                                   approval=approval, attachments=attachments, register=register, force=force)
     proj = sanitize_project_name(project) or extract_project_from_text(prompt)
     prompt = ensure_project_header(prompt, proj)
 
@@ -989,6 +996,29 @@ def backend_prompt_batch(
     _ = return_home
     if not jobs:
         return []
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_dispatch import identity_followup, identity_new_worker
+        results = []
+        for item in jobs:
+            target, text = item[0], item[1]
+            job_model = item[2] if len(item) > 2 else model
+            job_effort = item[3] if len(item) > 3 else effort
+            job_attachments = list(item[4] or []) if len(item) > 4 else []
+            lease_token = item[5] if len(item) > 5 else None
+            try:
+                if target.get("convId"):
+                    result = identity_followup(target, text, model=job_model, effort=job_effort,
+                                               project=project, attachments=job_attachments, force=force)
+                else:
+                    result = identity_new_worker(int(target["acct"]), text, name=str(target["name"]),
+                                                 model=job_model, effort=job_effort, project=project,
+                                                 attachments=job_attachments, force=force, lease_token=lease_token)
+                results.append(result)
+            except Exception as exc:
+                results.append({"name": target.get("name"), "acct": target.get("acct"),
+                                "convId": target.get("convId"), "ok": False, "error": str(exc)})
+        return results
     proj = sanitize_project_name(project)
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
@@ -1443,6 +1473,10 @@ def backend_approve_batch(
     _ = return_home
     if not targets:
         return []
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_tasks import identity_approve
+        return [identity_approve(target, actor=actor) for target in targets]
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")

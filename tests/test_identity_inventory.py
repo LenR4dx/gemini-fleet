@@ -71,6 +71,47 @@ class IdentityInventoryTests(unittest.TestCase):
         self.assertEqual(result["error"], "account_slot_ambiguous")
         evaluate.assert_not_called()
 
+    def test_identity_scan_preserves_full_consumer_result_and_valid_js(self) -> None:
+        from gemini_fleet import account_tasks
+        captured = []
+        def evaluate(key, expression, **_kwargs):
+            captured.append(expression)
+            return {"status": 200, "respFull": "x" * 25000, "respLen": 25000}
+        item = {"accountKey": "a" * 64, "surface": "consumer", "acct": 1, "name": "w", "convId": "abc123"}
+        with mock.patch.object(account_tasks, "scoped_eval", side_effect=evaluate):
+            row = account_tasks.identity_scan([item])[0]
+        self.assertEqual(len(row["respFull"]), 25000)
+        if shutil.which("node"):
+            with tempfile.TemporaryDirectory() as td:
+                path = pathlib.Path(td) / "scan.js"
+                path.write_text(captured[0])
+                subprocess.run(["node", "--check", str(path)], check=True, capture_output=True, text=True)
+
+    def test_unbound_task_is_never_polled(self) -> None:
+        from gemini_fleet import account_tasks
+        with mock.patch.object(account_tasks, "scoped_eval") as evaluate:
+            row = account_tasks.identity_scan([{"surface": "consumer", "acct": 1, "convId": "abc"}])[0]
+        self.assertEqual(row["err"], "account_identity_unbound")
+        evaluate.assert_not_called()
+
+    def test_enterprise_result_reports_rendered_text_without_claiming_completeness(self) -> None:
+        from gemini_fleet import account_tasks
+        key = "a" * 64
+        target_row = {"name": "w", "acct": 0, "surface": "enterprise", "convId": "123456", "accountKey": key}
+        state_row = {**target_row, "candState": [2], "state": "IDLE", "resultStatus": "UNKNOWN"}
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "identities.json"
+            path.write_text(json.dumps({"version": 1, "salt": "b" * 64, "accounts": {key: {"surface": "enterprise"}}}))
+            with mock.patch.object(identities, "IDENTITIES_FILE", path), \
+                 mock.patch.object(account_tasks, "identity_scan", return_value=[state_row]), \
+                 mock.patch.object(account_tasks, "scoped_eval", return_value={"origin": "https://enterprise.gemini.google.com", "cid": "00000000-0000-4000-8000-000000000001", "index": 0}), \
+                 mock.patch.object(identities, "_attached_cdp_url", return_value="ws://localhost:9222/devtools/browser/test"), \
+                 mock.patch.object(account_tasks.subprocess, "run", return_value=mock.Mock(stdout=json.dumps({"ok": True, "text": "answer", "completeness": "UNKNOWN"}))):
+                result = account_tasks.identity_result(target_row)
+        self.assertEqual(result["respFull"], "answer")
+        self.assertEqual(result["resultStatus"], "AVAILABLE_UNVERIFIED")
+        self.assertEqual(result["completeness"], "UNKNOWN")
+
     def test_live_cookie_identity_is_checked_and_index_is_not_identity(self) -> None:
         if not shutil.which("node"):
             self.skipTest("node is not installed")

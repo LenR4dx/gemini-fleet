@@ -1105,6 +1105,7 @@ const ZF_ENTERPRISE = (() => {
     return {
       id: String(task.id || ''),
       agentId: String(task.agentId || ''),
+      parentTaskId: String(task.parentTaskId || ''),
       title: String(task.title || '').slice(0, 180),
       state: String(task.state || ''),
       reason: String(detail.reason || detail.stateReason || ''),

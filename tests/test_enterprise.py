@@ -282,9 +282,11 @@ class EnterpriseClientTests(unittest.TestCase):
         self.assertFalse(out["modelsVerified"])
 
     def test_watcher_cannot_automatically_approve_enterprise_task(self) -> None:
-        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+        with mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as registry, \
+             mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
              mock.patch("gemini_fleet.enterprise.resume_task") as resume, \
              mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}):
+            registry.exists.return_value = False
             result = disp.backend_approve_batch([{"name": "w", "acct": 0, "convId": "1234", "surface": "enterprise"}], actor="watcher")
         resume.assert_not_called()
         self.assertEqual(result[0]["error"], "enterprise_approval_requires_explicit_action")
@@ -461,10 +463,12 @@ class EnterpriseClientTests(unittest.TestCase):
             self.assertNotIn("123456789", js)
             return [{"name": "hex", "acct": 0, "convId": "abc123", "status": 200, "stepCount": 1, "steps": []}]
 
-        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+        with mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as registry, \
+             mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
              mock.patch("gemini_fleet.enterprise.invoke", side_effect=fake_invoke), \
              mock.patch.object(rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
              mock.patch.object(rpc, "ab_eval", side_effect=fake_eval):
+            registry.exists.return_value = False
             rows = rpc.backend_scan([
                 {"name": "ent", "acct": 0, "convId": "123456789"},
                 {"name": "hex", "acct": 0, "convId": "abc123"},
@@ -475,11 +479,13 @@ class EnterpriseClientTests(unittest.TestCase):
         self.assertEqual(by_name["hex"]["convId"], "abc123")
 
     def test_new_worker_skips_the_consumer_pacer(self) -> None:
-        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+        with mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as registry, \
+             mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
              mock.patch("gemini_fleet.enterprise.enterprise_new_worker", return_value={"ok": True, "name": "w1", "convId": "99"}) as created, \
              mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}), \
              mock.patch.object(disp, "load_sessions_raw", return_value=[]), \
              mock.patch.object(disp, "reserve_webui_launch_slot") as paced:
+            registry.exists.return_value = False
             out = disp.backend_new_worker(0, "Reply with the single word pong.", name="w1")
             with self.assertRaises(RuntimeError) as ctx:
                 disp.backend_new_worker(0, "hi", attachments=["notes.md"])
@@ -492,10 +498,12 @@ class EnterpriseClientTests(unittest.TestCase):
         def stop_after_reserve(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("PACER_REACHED")
 
-        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+        with mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as registry, \
+             mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
              mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}), \
              mock.patch.object(disp, "load_sessions_raw", return_value=[]), \
              mock.patch.object(disp, "reserve_webui_launch_slot", side_effect=stop_after_reserve) as paced:
+            registry.exists.return_value = False
             with self.assertRaises(RuntimeError) as ctx:
                 disp.backend_new_worker(0, "hello", name="w1")
         self.assertIn("PACER_REACHED", str(ctx.exception))

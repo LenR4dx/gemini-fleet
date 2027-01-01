@@ -36,6 +36,10 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
     items = [it for it in items if it.get("convId")]
     if not items:
         return []
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_tasks import identity_scan
+        return identity_scan(items)
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
@@ -158,6 +162,10 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
 
 def backend_download(target: dict[str, Any], dest_dir: str, ack: bool = False) -> dict[str, Any]:
     """Fetch a worker's latest deliverable archive directly with ``&authuser=<K>`` (zero popups)."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_tasks import identity_download
+        return identity_download(target, dest_dir, ack=ack)
     scan = backend_scan([target], spacing_ms=50)
     if not scan or not scan[0].get("dlUrls"):
         return {"ok": False, "error": "no_download_url", "scan": scan[0] if scan else None}
@@ -237,6 +245,10 @@ def backend_abort(
     reason: str = "",
 ) -> dict[str, Any]:
     """Abort a wedged/running turn directly via ``NkpXw`` (``[1] -> [2]``)."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_tasks import identity_abort
+        return identity_abort(target, resp_id=resp_id, verify=verify)
     from ..enterprise import cancel_task, current_surface
     from ..surfaces import SURFACE_ENTERPRISE, item_surface
 
@@ -290,6 +302,9 @@ def backend_abort(
 
 def backend_delete_conversation(acct: int, conv_id: str, *, surface: str = "", agent_id: str = "") -> dict[str, Any]:
     """Delete a conversation remotely via ``useDeleteConversationMutation``."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        return {"ok": False, "error": "account_identity_required"}
     from ..enterprise import current_surface, delete_task
     from ..surfaces import SURFACE_ENTERPRISE, item_surface
 
@@ -319,6 +334,10 @@ def backend_release_workers(
     force: bool = False,
 ) -> list[dict[str, Any]]:
     """Close/delete finished sessions and return slots to the unnamed ``FREE`` pool."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        from ..account_tasks import identity_release
+        return identity_release(targets, project=project, delete_remote=delete_remote, force=force)
     proj = sanitize_project_name(project)
     results: list[dict[str, Any]] = []
     for tgt in targets:
@@ -716,6 +735,9 @@ def backend_upload_attachment(
     in a store-mode ``.zip`` archive (``zip -0 zedc.xz.zip zedc.xz``).
     Enterprise has no Scotty upload endpoint.
     """
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        raise RuntimeError("identity_bound_upload_not_implemented")
     from ..enterprise import current_surface
     from ..surfaces import SURFACE_ENTERPRISE
 

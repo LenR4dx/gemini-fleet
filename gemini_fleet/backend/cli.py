@@ -66,6 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_scan.add_argument("--only", help="Comma-separated worker names to scan")
     sp_scan.add_argument("--project", default=argparse.SUPPRESS, help="Filter scan to one project")
 
+    sp_result = sub.add_parser("result", help="Retrieve the full available response for an identity-bound worker.")
+    sp_result.add_argument("target")
+
     sp_dl = sub.add_parser("download", help="Direct-fetch latest .zip deliverable for a conversation across any account.")
     sp_dl.add_argument("target")
     sp_dl.add_argument("dest_dir")
@@ -184,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("accounts", help="Discover stable account identities in the existing browser tabs.")
     sp_iq = sub.add_parser("identity-quota", help="Read quota diagnostics per stable account identity.")
     sp_iq.add_argument("account_keys", nargs="*", help="Stable account keys; omit to query all discovered accounts")
+    sub.add_parser("pending-creations", help="List ambiguous account-bound submissions that require reconciliation.")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agent cooperative via --project <projName>).")
     sp_w.add_argument("--project", default=argparse.SUPPRESS)
@@ -274,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
                 if detail:
                     print(f"      {detail[:140]}")
         return 0
+    if args.cmd == "result":
+        from ..account_tasks import identity_result
+        row = identity_result(resolve_target(args.target))
+        print(json.dumps(row, indent=2))
+        return 0 if not row.get("err") else 1
     if args.cmd == "download":
         print(json.dumps(backend_download(resolve_target(args.target), args.dest_dir, ack=args.ack), indent=2))
         return 0
@@ -455,6 +464,11 @@ def main(argv: list[str] | None = None) -> int:
         from ..account_quota import identity_quotas
 
         print(json.dumps(identity_quotas(args.account_keys), indent=2))
+        return 0
+    if args.cmd == "pending-creations":
+        from ..account_dispatch import list_pending_creations
+
+        print(json.dumps(list_pending_creations(), indent=2))
         return 0
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))

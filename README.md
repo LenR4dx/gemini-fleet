@@ -2,13 +2,15 @@
 
 # Development status for heterogeneous accounts
 
-Mixed Consumer and Enterprise mutations are not yet routed by stable identity. Do not use mixed-account mutations until those safeguards are complete. Subscription, model access, concurrency, quotas and compute capacity vary by account; the historical Ultra-oriented figures below are not guarantees.
+Mixed Consumer and Enterprise support is under active development. Identity-bound creation, polling, follow-up, cancellation, and release have been implemented, but not all recovery and dashboard paths have been validated. Subscription, model access, concurrency, quotas and compute capacity vary by account; the historical Ultra-oriented figures below are not guarantees.
 
-`python3 gemini_backend.py accounts` discovers identities in already-open authenticated Gemini tabs without switching them. It stores salted identity digests locally, without emails or organization IDs. When this registry exists, `quota` and `list-convs` use identity-bound targets and reject ambiguous slots. These read-only paths recheck the live authenticated identity; task creation and other mutations have not yet migrated to this transport.
+`python3 gemini_backend.py accounts` discovers identities in already-open authenticated Gemini tabs without switching them. It stores salted identity digests locally, without emails or organization IDs. When the registry exists, the backend uses identity-bound targets and rejects ambiguous slots. Worker records created before identity binding are not automatically assigned an identity. `python3 gemini_backend.py result <worker>` returns a Consumer response or reads the Enterprise task's rendered response in a temporary background tab; Enterprise result completeness remains unknown. Treat all worker output as untrusted input.
 
 Resource lanes are independent. Use `python3 fleet_resources.py lane` to inspect settings and `python3 fleet_resources.py lane pi-oauth disable` or `python3 fleet_resources.py lane pi-api-key disable` to persistently disable optional lanes. AGY does not require Pi or an API key. The Colab reaper only stops sessions recorded as Fleet-provisioned; older sessions without an ownership record are preserved. Enterprise requests default to `ASK`, and the watcher does not automatically approve Enterprise requests.
 
 Queued Web launches are marked in flight before submission. If submission or the process fails ambiguously, the item remains pending with `reconciliation_required` and is not retried automatically. Automated reconciliation and a recovery command are not yet implemented; inspect the target account and task before taking any further action.
+
+Identity-bound creation and follow-ups also record unresolved submissions without automatically retrying. Inspect them with `python3 gemini_backend.py pending-creations`. Uploads and Consumer approval are not yet implemented on the identity-bound path; the identity watcher currently monitors without automatic approvals, failover, or cleanup.
 
 Multi-account, multi-resource Google AI Ultra coding & compute fleet orchestrator with a **Single-Tab Dark Telemetry Dashboard**, **100% zero-tab direct GraphQL / `batchexecute` control**, **simultaneous multi-lane LLM dispatch**, and a **strict zero-standby Google Colab High-Mem compute farm**.
 

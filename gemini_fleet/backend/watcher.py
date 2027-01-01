@@ -327,6 +327,8 @@ def classify_and_update_state(
                     cur_record["state"] = r.get("state")
             elif prev.get("surface"):
                 cur_record["surface"] = prev.get("surface")
+            if r.get("accountKey"):
+                cur_record["accountKey"] = r["accountKey"]
             if isinstance(origin_spec, dict):
                 cur_record["originSpec"] = origin_spec
             if isinstance(retry_state, dict):
@@ -841,8 +843,36 @@ def backend_cleanup_sessions(
     }
 
 
+def _identity_watch(args: argparse.Namespace) -> None:
+    """Monitor identity-bound workers without invoking legacy automatic mutations."""
+    project = sanitize_project_name(getattr(args, "project", None) or os.environ.get("GEMINI_PROJECT"))
+    daemon = bool(getattr(args, "daemon", False))
+    deadline = float("inf") if daemon else time.time() + max(1, int(getattr(args, "timeout", 1800)))
+    interval = max(10, int(getattr(args, "interval", 12)))
+    previous = None
+    while time.time() < deadline:
+        tracked = load_tracked_conversations(project=project)
+        raw = backend_scan(tracked, spacing_ms=max(250, int(getattr(args, "spacing_ms", 500)))) if tracked else []
+        rows = classify_and_update_state(raw, zombie_mins=float(getattr(args, "zombie_mins", 12)),
+                                         zero_step_zombie_mins=float(getattr(args, "zero_step_zombie_mins", 5)))
+        status = [{"name": r.get("name"), "acct": r.get("acct"), "surface": r.get("surface"),
+                   "kind": r.get("kind"), "state": r.get("state"), "error": r.get("err")} for r in rows]
+        if status != previous:
+            print(json.dumps({"event": "identity_watch", "workers": status}), flush=True)
+            previous = status
+        if not daemon and (not rows or all(r.get("kind") in ("DONE_WAIT", "DONE_ACKED", "DONE+DL", "DONE_APPROVAL", "ERROR", "GAVE_UP") or r.get("err") for r in rows)):
+            return
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(interval, remaining))
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
     """Run the cooperative project-scoped backend watcher / daemon."""
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        return _identity_watch(args)
     daemon_mode = bool(getattr(args, "daemon", False))
     project = sanitize_project_name(getattr(args, "project", None) or os.environ.get("GEMINI_PROJECT"))
     events_jsonl = str(getattr(args, "events_jsonl", "") or "")

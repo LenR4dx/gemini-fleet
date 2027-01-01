@@ -31,6 +31,9 @@ def _copy_surface_fields(src: dict[str, Any], dest: dict[str, Any]) -> None:
         dest["surface"] = surface
     if src.get("agentId"):
         dest["agentId"] = str(src["agentId"])
+    key = src.get("accountKey")
+    if isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+        dest["accountKey"] = key
 
 
 def load_state() -> dict[str, Any]:
@@ -291,6 +294,8 @@ def slot_has_active_lease(entry: dict[str, Any], *, now: float | None = None) ->
     """Return True if a ``convId=None`` slot currently holds an unexpired launch lease."""
     if entry.get("convId"):
         return False
+    if entry.get("pendingOperation"):
+        return True
     ts = float(entry.get("reservedUntilTs") or 0.0)
     cur = time.time() if now is None else float(now)
     return ts > cur
@@ -313,6 +318,8 @@ def load_sessions_raw() -> list[dict[str, Any]]:
         proj = sanitize_project_name(entry.get("project")) if cid else None
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
         _copy_surface_fields(entry, rec)
+        if not cid and entry.get("pendingOperation"):
+            rec["pendingOperation"] = str(entry["pendingOperation"])
         if cid and entry.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
         elif not cid:
@@ -343,6 +350,8 @@ def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
         proj = sanitize_project_name(e.get("project")) if cid else None
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
         _copy_surface_fields(e, rec)
+        if not cid and e.get("pendingOperation"):
+            rec["pendingOperation"] = str(e["pendingOperation"])
         if cid and e.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
         elif not cid:
@@ -492,6 +501,8 @@ def load_tracked_conversations(
         }
         if entry.get("agentId"):
             row["agentId"] = str(entry["agentId"])
+        if entry.get("accountKey"):
+            row["accountKey"] = str(entry["accountKey"])
         by_name[(acct, name)] = row
         if cid:
             seen_cids.add((acct, cid))
