@@ -14,6 +14,50 @@ from gemini_fleet.resources.profiles import read_env_gemini_api_key_slots, resol
 
 
 class ResourcesAndColabTests(unittest.TestCase):
+    def test_resource_lane_settings_persist_independently(self) -> None:
+        from gemini_fleet.resources import lanes
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(lanes, "LANES_FILE", pathlib.Path(td) / "lanes.json"):
+            lanes.set_lane("pi-oauth", False)
+            lanes.set_lane("pi-api-key", False)
+            state = lanes.load_lanes()
+        self.assertFalse(state["pi-oauth"])
+        self.assertFalse(state["pi-api-key"])
+        self.assertTrue(state["agy"])
+        self.assertTrue(state["colab"])
+
+    def test_inventory_does_not_create_cross_lane_profiles(self) -> None:
+        from gemini_fleet.resources import probes
+        agy = [{"profile": f"gemini{i}", "signedIn": True, "weeklyRemainingPct": None} for i in range(3)]
+        colab = [{"profile": "gemini0", "hasAdc": True, "sessions": [], "balanceUnits": 363}]
+        with mock.patch.object(probes, "load_active_workers", return_value={}), \
+             mock.patch.object(probes, "scan_live_cli_processes", return_value={}), \
+             mock.patch.object(probes, "load_colab_activity", return_value={}):
+            llm, compute = probes._build_worker_boxes(expected_profiles=["gemini0", "gemini1", "gemini2"],
+                env_api_slots=[], pi_res=[], agy_res=agy, colab_res=colab, now_ts=0)
+        self.assertEqual([x["profile"] for x in llm], ["gemini0", "gemini1", "gemini2"])
+        self.assertEqual([x["profile"] for x in compute], ["gemini0"])
+        self.assertTrue(all(x["service"] == "agy" for x in llm))
+
+    def test_reaper_never_stops_unowned_runtimes_even_when_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = pathlib.Path(td) / "gemini0"
+            profile.mkdir()
+            with mock.patch.object(colab_mod, "colab_session_instances", return_value={"unrelated": "instance-1"}), \
+                 mock.patch.object(colab_mod, "load_colab_activity", return_value={}), \
+                 mock.patch.object(colab_mod, "load_active_workers", return_value={}), \
+                 mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}), \
+                 mock.patch.object(colab_mod.subprocess, "run") as stop:
+                self.assertEqual(colab_mod.reap_idle_colab_vms([profile], force_stop=True), [])
+                stop.assert_not_called()
+            with mock.patch.object(colab_mod, "colab_session_instances", return_value={"unrelated": "replacement"}), \
+                 mock.patch.object(colab_mod, "load_colab_activity", return_value={"gemini0:unrelated": {"owned": True, "instanceId": "original"}}), \
+                 mock.patch.object(colab_mod, "load_active_workers", return_value={}), \
+                 mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}), \
+                 mock.patch.object(colab_mod.subprocess, "run") as stop:
+                self.assertEqual(colab_mod.reap_idle_colab_vms([profile], force_stop=True), [])
+                stop.assert_not_called()
+
     def test_packed_env_api_keys_never_leak_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env_f = pathlib.Path(td) / ".env"
@@ -82,10 +126,10 @@ class ResourcesAndColabTests(unittest.TestCase):
                 return ["hm_stale", "hm_live"] if pdir == prof_dir else []
 
             with (
-                mock.patch.object(colab_mod, "colab_list_sessions", side_effect=fake_list),
+                mock.patch.object(colab_mod, "colab_session_instances", side_effect=lambda p: {s: s + '-instance' for s in fake_list(p)}),
                 mock.patch.object(colab_mod, "load_active_workers", return_value={}),
                 mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={"colab:gemini0:hm_live": {"kind": "WORKING"}}),
-                mock.patch.object(colab_mod, "load_colab_activity", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value={"gemini0:hm_stale": {"owned": True, "instanceId": "hm_stale-instance"}}),
                 mock.patch.object(colab_mod, "drop_colab_activity"),
                 mock.patch.object(colab_mod.subprocess, "run", side_effect=fake_run),
             ):
@@ -114,10 +158,10 @@ class ResourcesAndColabTests(unittest.TestCase):
         self.assertEqual(len(plan["resourceCatalog"]), 5)
         self.assertEqual(len(plan["steps"]), 7)
         step3 = next(s for s in plan["steps"] if s["step"] == 3)
-        self.assertEqual(step3["missingProfiles"], ["gemini1"])
+        self.assertEqual(step3["missingProfiles"], [])
         step6 = next(s for s in plan["steps"] if s["step"] == 6)
-        self.assertEqual(step6["missingProfiles"], ["gemini0", "gemini1"])
-        self.assertTrue(any("set-quota-project" in a for a in step6["actions"]))
+        self.assertEqual(step6["missingProfiles"], [])
+        self.assertEqual(step6["status"], "OPTIONAL")
 
     def test_colab_panel_refresh_passes_refresh_flag_and_tracks_detached_working(self) -> None:
         from gemini_fleet.resources import probes as probes_mod
@@ -185,6 +229,8 @@ class ResourcesAndColabTests(unittest.TestCase):
                 "gemini0:hm_det": {
                     "profile": "gemini0",
                     "session": "hm_det",
+                    "owned": True,
+                    "instanceId": "instance-det",
                     "busy": True,
                     "detached": True,
                     "pid": None,
@@ -200,7 +246,7 @@ class ResourcesAndColabTests(unittest.TestCase):
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             with (
-                mock.patch.object(colab_mod, "colab_list_sessions", side_effect=lambda p: ["hm_det"] if p == prof_dir else []),
+                mock.patch.object(colab_mod, "colab_session_instances", side_effect=lambda p: {"hm_det": "instance-det"} if p == prof_dir else {}),
                 mock.patch.object(colab_mod, "load_active_workers", return_value={}),
                 mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
                 mock.patch.object(colab_mod, "load_colab_activity", return_value=fake_act),
@@ -216,7 +262,7 @@ class ResourcesAndColabTests(unittest.TestCase):
 
             # Once remote PID exits, reaper stops the idle VM cleanly.
             with (
-                mock.patch.object(colab_mod, "colab_list_sessions", side_effect=lambda p: ["hm_det"] if p == prof_dir else []),
+                mock.patch.object(colab_mod, "colab_session_instances", side_effect=lambda p: {"hm_det": "instance-det"} if p == prof_dir else {}),
                 mock.patch.object(colab_mod, "load_active_workers", return_value={}),
                 mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
                 mock.patch.object(colab_mod, "load_colab_activity", return_value=fake_act),
@@ -248,6 +294,7 @@ class ResourcesAndColabTests(unittest.TestCase):
                 {"id": "j2", "prompt": "Task 2"},
             ]), encoding="utf-8")
             fake_survey = {
+                "web": {"accounts": [{"acct": 0}, {"acct": 2}]},
                 "prioritySummary": {
                     "tier1_webUltraAccounts": 2,
                     "tier2a_piApiKeyReady": [],
@@ -349,11 +396,12 @@ class ResourcesAndColabTests(unittest.TestCase):
             with (
                 mock.patch.object(runners_mod, "AGY_PROFILES_DIR", tdp),
                 mock.patch.object(runners_mod, "record_worker_state"),
-                mock.patch.object(runners_mod, "_run_pgroup", return_value=(0, "ok", "")),
+                mock.patch.object(runners_mod, "_run_pgroup", return_value=(0, "ok", "")) as run,
                 mock.patch.object(runners_mod, "_refresh_panel_resources") as m_ref,
             ):
                 res = runners_mod.run_agy_session("gemini0", "hi", force=True)
             self.assertTrue(res["ok"])
+            self.assertNotIn("--dangerously-skip-permissions", run.call_args.args[0])
             self.assertEqual(m_ref.call_count, 2)
             self.assertEqual(m_ref.call_args_list[0].kwargs, {"async_bg": True})
             self.assertEqual(m_ref.call_args_list[1].kwargs, {"async_bg": True, "min_interval_s": 0.0})
@@ -413,26 +461,26 @@ class ResourcesAndColabTests(unittest.TestCase):
         by_acct = {a["acct"]: a for a in res["accounts"]}
         self.assertFalse(by_acct[0]["isUltra"])
         self.assertEqual(by_acct[0]["plan"], "Standard")
-        self.assertEqual(by_acct[0]["maxWorkers"], 0)
+        self.assertIsNone(by_acct[0]["maxWorkers"])
 
         self.assertFalse(by_acct[1]["isUltra"])
-        self.assertEqual(by_acct[1]["plan"], "AI Pro")
-        self.assertEqual(by_acct[1]["maxWorkers"], 0)
+        self.assertEqual(by_acct[1]["plan"], "TIER1 (plan unknown)")
+        self.assertIsNone(by_acct[1]["maxWorkers"])
 
         self.assertTrue(by_acct[2]["isUltra"])
         self.assertEqual(by_acct[2]["plan"], "AI Ultra")
-        self.assertEqual(by_acct[2]["maxWorkers"], 15)
+        self.assertIsNone(by_acct[2]["maxWorkers"])
         self.assertEqual(by_acct[2]["pct5h"], 25.0)
         self.assertEqual(by_acct[2]["pctWeekly"], 50.0)
 
         self.assertFalse(by_acct[3]["isUltra"])
         self.assertEqual(by_acct[3]["plan"], "Workspace")
-        self.assertEqual(by_acct[3]["maxWorkers"], 0)
+        self.assertIsNone(by_acct[3]["maxWorkers"])
 
-        # Legacy payload without explicit subscriptionTier still falls back to has_gxu
-        self.assertTrue(by_acct[4]["isUltra"])
-        self.assertEqual(by_acct[4]["plan"], "AI Ultra")
-        self.assertEqual(by_acct[4]["maxWorkers"], 15)
+        # GXU alone does not establish a subscription tier.
+        self.assertFalse(by_acct[4]["isUltra"])
+        self.assertEqual(by_acct[4]["plan"], "Unknown")
+        self.assertIsNone(by_acct[4]["maxWorkers"])
 
     def test_backend_quota_fingerprint_is_order_and_credit_independent(self) -> None:
         import json

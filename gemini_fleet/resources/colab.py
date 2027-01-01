@@ -2,8 +2,7 @@
 
 Key invariants merged from ``colab-offload``:
   1. Zero standby billing: ``colab exec`` stops the VM immediately on exit unless ``--keep`` is passed.
-  2. Automatic 15s singleton background reaper stops EVERY non-busy VM of ANY shape idle >= 60s across
-     all ``~/.colab/profiles/*`` AND default ``~/.config/colab-cli/sessions.json``.
+  2. The reaper only stops Fleet-provisioned sessions recorded as owned locally.
   3. Never trust stale ``sessions.json`` ``running: true`` — cross-check real local PIDs & ``ps``.
   4. Never run hardware-PMU benchmarks (``ZED_BENCH_REQUIRE_PMU=1``) on Colab (fail-closed refusal).
   5. Always scrub emails (``@``) and runtime-proxy URLs from all ``colab`` CLI output.
@@ -83,6 +82,8 @@ def touch_colab_activity(
     detached: bool = False,
     remote_pid: int | None = None,
     status_line: str | None = None,
+    owned: bool = False,
+    instance_id: str | None = None,
 ) -> None:
     now_ts = int(time.time())
     data = load_colab_activity()
@@ -96,6 +97,8 @@ def touch_colab_activity(
         "detached": bool(detached) if busy else False,
         "createdTs": int(cur.get("createdTs") or now_ts),
         "lastActiveTs": now_ts,
+        "owned": bool(owned or cur.get("owned")),
+        "instanceId": instance_id or cur.get("instanceId"),
     }
     if busy and detached:
         eff_rpid = remote_pid if remote_pid is not None else cur.get("remotePid")
@@ -239,7 +242,7 @@ def stop_colab_reaper() -> dict[str, Any]:
     return {"stopped": True, "pid": pid}
 
 
-def colab_list_sessions(profile_dir: Path | None) -> list[str]:
+def colab_session_instances(profile_dir: Path | None) -> dict[str, str]:
     """Query live named Colab session names from Google's server for one profile.
 
     Skips unnamed ``[?]`` entries (which often belong to another isolated profile's ``sessions.json``
@@ -254,15 +257,19 @@ def colab_list_sessions(profile_dir: Path | None) -> list[str]:
         timeout=25,
     )
     if r.returncode != 0:
-        return []
-    out: list[str] = []
+        return {}
+    out: dict[str, str] = {}
     for line in (r.stdout or "").splitlines():
-        m = re.match(r"^\s*\[([^\]]+)\]\s+\S", line)
+        m = re.match(r"^\s*\[([^\]]+)\]\s+(\S+)", line)
         if m:
             sname = m.group(1).strip()
             if sname and sname != "?" and sname.lower() != "colab":
-                out.append(sname)
+                out[sname] = m.group(2)
     return out
+
+
+def colab_list_sessions(profile_dir: Path | None) -> list[str]:
+    return list(colab_session_instances(profile_dir))
 
 
 def _refresh_panel_resources(*, async_bg: bool = False, min_interval_s: float = 4.0) -> None:
@@ -345,7 +352,7 @@ def reap_idle_colab_vms(
     force_stop: bool = False,
     push_panel: bool = False,
 ) -> list[dict[str, Any]]:
-    """Stop every non-busy Colab VM (ALL shapes, zero standby) idle ``>= idle_secs``."""
+    """Stop Fleet-owned non-busy Colab VMs idle at least ``idle_secs``."""
     stopped_now: list[dict[str, Any]] = []
     live_fp: list[list[Any]] = []
     now_dt = datetime.now()
@@ -366,7 +373,8 @@ def reap_idle_colab_vms(
                 if isinstance(v, dict):
                     meta_by_name[str(v.get("name") or k)] = v
 
-        live_sessions = colab_list_sessions(pdir)
+        live_instances = colab_session_instances(pdir)
+        live_sessions = list(live_instances)
         live_set = set(live_sessions)
         for akey in list(activity.keys()):
             if akey.startswith(f"{prof_name}:") and akey.split(":", 1)[1] not in live_set:
@@ -381,6 +389,8 @@ def reap_idle_colab_vms(
             wcur = wstates.get(wid) or {}
             wpid = wcur.get("pid")
             act_rec = activity.get(f"{prof_name}:{sname}") or {}
+            if not act_rec.get("owned") or not act_rec.get("instanceId") or act_rec["instanceId"] != live_instances.get(sname):
+                continue
             act_pid = act_rec.get("pid")
             is_detached = bool(act_rec.get("detached") or wcur.get("detached"))
             detached_window_s = max(idle_secs, 90)
@@ -587,7 +597,8 @@ def cmd_colab(args: argparse.Namespace) -> int:
                 r = subprocess.run(cmd, env=colab_env(p), capture_output=True, text=True, timeout=120)
                 if r.returncode == 0:
                     cur.append(sname)
-                    touch_colab_activity(p.name, sname, busy=False)
+                    instance_id = colab_session_instances(p).get(sname)
+                    touch_colab_activity(p.name, sname, busy=False, owned=bool(instance_id), instance_id=instance_id)
                     created.append({"profile": p.name, "session": sname})
                     progressed = True
                 else:
@@ -638,6 +649,9 @@ def cmd_colab(args: argparse.Namespace) -> int:
         )
         cmd = colab_base_cmd(pdir) + ["exec", "-s", args.session, "--timeout", str(args.timeout)]
         wid = f"colab:{args.profile}:{args.session}"
+        ownership = load_colab_activity().get(f"{args.profile}:{args.session}") or {}
+        fleet_owned = bool(ownership.get("owned") and ownership.get("instanceId") and
+                           colab_session_instances(pdir).get(args.session) == ownership["instanceId"])
         hdrs = re.findall(r'echo\s+"===\s*([^"]+?)\s*==="', script_body)
         sline = " · ".join(hdrs[:3])[:110] if hdrs else (Path(args.script).name if args.script else script_body.strip().splitlines()[0][:100])
         t0 = time.time()
@@ -707,7 +721,7 @@ def cmd_colab(args: argparse.Namespace) -> int:
                     "detached": False,
                 },
             )
-            if not getattr(args, "keep", False):
+            if not getattr(args, "keep", False) and fleet_owned:
                 subprocess.run(colab_base_cmd(pdir) + ["stop", "-s", args.session], env=cenv, capture_output=True, text=True, timeout=60)
                 drop_colab_activity(args.profile, args.session)
             else:

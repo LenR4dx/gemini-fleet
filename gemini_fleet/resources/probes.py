@@ -36,6 +36,7 @@ from ..config import (
     read_json,
 )
 from .colab import colab_reaper_status, load_colab_activity
+from .lanes import load_lanes
 from .profiles import (
     agy_env,
     colab_base_cmd,
@@ -69,19 +70,19 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                         is_tier1 = bool(item.get("isTier1ConsumerAccount"))
                         is_plus = bool(item.get("isTierNeonConsumerAccount"))
                         pools = item.get("pools") or []
-                        has_gxu = any("GXU_" in str(p.get("poolType", "")) for p in pools if isinstance(p, dict))
                         is_ultra = (
                             tier_u == "TIER2"
                             or "ultra" in tier.lower()
                             or is_tier2
-                            or (not tier and not is_tier1 and not is_plus and has_gxu)
                         ) and not is_dasher
                         if is_ultra:
                             plan = "AI Ultra"
+                        elif item.get("surface") == "enterprise":
+                            plan = "Enterprise"
                         elif is_dasher:
                             plan = "Workspace"
                         elif tier_u == "TIER1" or is_tier1:
-                            plan = "AI Pro"
+                            plan = "TIER1 (plan unknown)"
                         elif is_plus:
                             plan = "AI Plus"
                         elif tier_u == "TIER0":
@@ -99,7 +100,8 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                             "isUltra": is_ultra,
                             "pct5h": pct5,
                             "pctWeekly": pctw,
-                            "maxWorkers": MAX_WORKERS_PER_ACCOUNT if is_ultra else 0,
+                            "maxWorkers": None,
+                            "surface": item.get("surface") or "consumer",
                         })
                     out["source"] = "live_quota"
                     out["accounts"] = accts
@@ -119,10 +121,10 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
             {
                 "acct": a,
                 "email": None,
-                "plan": "AI Ultra (cached)",
-                "isUltra": True,
+                "plan": "Unknown (cached sessions)",
+                "isUltra": False,
                 "trackedWorkers": cnt,
-                "maxWorkers": MAX_WORKERS_PER_ACCOUNT,
+                "maxWorkers": None,
             }
             for a, cnt in sorted(by_acct.items())
         ]
@@ -132,7 +134,8 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
 def pi_auth_check(agent_dir: Path, provider: str) -> dict[str, Any]:
     try:
         r = subprocess.run(
-            [pi_bin(), "--agent-dir", str(agent_dir), "auth", "check", "--provider", provider, "--json", "--no-refresh"],
+            [pi_bin(), "auth", "check", "--provider", provider, "--json", "--no-refresh"],
+            env={**os.environ, "PI_CODING_AGENT_DIR": str(agent_dir)},
             capture_output=True,
             text=True,
             timeout=12,
@@ -191,7 +194,7 @@ def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, 
             write_email_hint(profile_dir, email)
             signed_in = True
         elif r.returncode == 0:
-            signed_in = True
+            status_err = "Authentication identity not verified"
         else:
             status_err = out[:160]
     except Exception as exc:
@@ -218,7 +221,8 @@ def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, 
             pass
 
     cd, cd_rem = is_cooled_down("agy", name)
-    has_quota = (weekly_rem is None or weekly_rem > 0.0) and (five_h_rem is None or five_h_rem > 0.0)
+    exhausted = (weekly_rem is not None and weekly_rem <= 0.0) or (five_h_rem is not None and five_h_rem <= 0.0)
+    quota_status = "EXHAUSTED" if exhausted else ("UNKNOWN" if weekly_rem is None else "READY")
     return {
         "profile": name,
         "dir": str(profile_dir),
@@ -228,7 +232,8 @@ def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, 
         "weeklyRemainingPct": None if weekly_rem is None else round(weekly_rem * 100.0, 1),
         "fiveHourRemainingPct": None if five_h_rem is None else round(five_h_rem * 100.0, 1),
         "weeklyReset": weekly_reset,
-        "hasGeminiQuota": signed_in and has_quota and not cd,
+        "hasGeminiQuota": signed_in and quota_status == "READY" and not cd,
+        "quotaStatus": quota_status,
         "cooledDown": cd,
         "cooldownSec": int(cd_rem),
     }
@@ -356,7 +361,7 @@ def _build_worker_boxes(
         })
 
     pi_by = {p["profile"]: p for p in pi_res}
-    for prof in expected_profiles:
+    for prof in sorted(pi_by, key=profile_sort_key):
         p = pi_by.get(prof)
         wid = f"pi-oauth:{prof}"
         act = resolve_live_worker_entry(wid, reg_workers, live_procs, now_ts)
@@ -381,7 +386,7 @@ def _build_worker_boxes(
         })
 
     agy_by = {a["profile"]: a for a in agy_res}
-    for prof in expected_profiles:
+    for prof in sorted(agy_by, key=profile_sort_key):
         a = agy_by.get(prof)
         wid = f"agy:{prof}"
         act = resolve_live_worker_entry(wid, reg_workers, live_procs, now_ts)
@@ -410,7 +415,7 @@ def _build_worker_boxes(
     compute_workers: list[dict[str, Any]] = []
     colab_activity = load_colab_activity()
     colab_by = {c["profile"]: c for c in colab_res}
-    for prof in expected_profiles:
+    for prof in sorted(colab_by, key=profile_sort_key):
         c = colab_by.get(prof)
         if not c or not c["hasAdc"]:
             compute_workers.append({
@@ -470,84 +475,6 @@ def _build_worker_boxes(
     return (llm_workers, compute_workers)
 
 
-def _compute_setup_gaps(
-    *,
-    web_ultra: list[dict[str, Any]],
-    all_emails: list[str],
-    expected_profiles: list[str],
-    target_ultra_count: int,
-    env_api_slots: list[dict[str, Any]],
-    total_api_keys_configured: int,
-    pi_by: dict[str, dict[str, Any]],
-    agy_by: dict[str, dict[str, Any]],
-    colab_by: dict[str, dict[str, Any]],
-) -> list[dict[str, str]]:
-    """Build bidirectional setup-gap recommendations across all 5 resource lanes."""
-    gaps: list[dict[str, str]] = []
-    script_ref = f"python3 {REPO_ROOT / 'fleet_resources.py'}"
-    web_emails = {a["email"] for a in web_ultra if a.get("email")}
-    if len(web_ultra) < target_ultra_count:
-        missing_web = [e for e in all_emails if e not in web_emails]
-        gaps.append({
-            "service": "web",
-            "reason": (
-                f"Chrome Gemini Web UI has {len(web_ultra)} Ultra account(s), but {target_ultra_count} "
-                f"accounts are known across CLI/API/Colab profiles"
-                + (f" (missing in Chrome: {', '.join(missing_web)})" if missing_web else "")
-            ),
-            "command": (
-                "Open https://gemini.google.com in your attached Chrome window -> click profile avatar -> "
-                "Add another account for each missing Ultra login. Workspace Business redirects to enterprise.gemini.google.com; stay on that tab. Then re-run: "
-                f"python3 {REPO_ROOT / 'gemini_backend.py'} quota"
-            ),
-        })
-
-    if total_api_keys_configured < target_ultra_count:
-        missing_n = target_ultra_count - total_api_keys_configured
-        next_idx = len(env_api_slots)
-        gaps.append({
-            "service": "pi-api-key",
-            "reason": (
-                f"{total_api_keys_configured}/{target_ultra_count} packed Gemini API keys configured in "
-                f"{ENV_FILE} ({missing_n} more Ultra account(s) can unlock another $100/mo free AI Studio "
-                "promo credit: sign up on aistudio.google.com, add billing + non-recurring $5, link billing "
-                "to a new API key, accept the $100/mo promo offer)"
-            ),
-            "command": f"Append GOOGLE_GEMINI_API_KEY_{next_idx}=<key> (through _{target_ultra_count - 1}) to {ENV_FILE} (chmod 600 {ENV_FILE})",
-        })
-
-    for prof in expected_profiles:
-        em = (agy_by.get(prof) or {}).get("email") or (colab_by.get(prof) or {}).get("email") or ""
-        em_tag = f" ({em})" if em else ""
-        if prof not in pi_by or not pi_by[prof]["oauthReady"]:
-            why = (pi_by.get(prof) or {}).get("oauthReason") or "not configured / 7-day OAuth expired"
-            gaps.append({
-                "service": "pi-oauth",
-                "profile": prof,
-                "reason": f"pi Google AI Ultra OAuth ($100/mo x 12mo 3P credit) missing/expired for {prof}{em_tag}: {why}",
-                "command": f"{script_ref} login pi-oauth {prof}",
-            })
-        if prof not in agy_by or not agy_by[prof]["signedIn"]:
-            gaps.append({
-                "service": "agy",
-                "profile": prof,
-                "reason": f"agy CLI OAuth not signed in for {prof}{em_tag}",
-                "command": f"{script_ref} login agy {prof}",
-            })
-        if prof not in colab_by or not colab_by[prof]["hasAdc"]:
-            gaps.append({
-                "service": "colab",
-                "profile": prof,
-                "reason": (
-                    f"Colab ADC login missing for {prof}{em_tag} "
-                    f"(worth ~{DEFAULT_MAX_HM_PER_COLAB_ACCT}x 8-core/50GB high-mem VMs; "
-                    f"ignore gcloud's harmless 'Cannot find a quota project to add to ADC' warning — do NOT run set-quota-project)"
-                ),
-                "command": f"{script_ref} login colab {prof}",
-            })
-    return gaps
-
-
 def run_survey(
     *,
     live_web: bool = True,
@@ -556,77 +483,45 @@ def run_survey(
     resolve_colab_emails: bool = False,
 ) -> dict[str, Any]:
     """Run a full cross-account survey across all 5 resource lanes and cache the snapshot."""
-    web = probe_web_accounts(live=live_web)
-    pi_dirs = list_profile_dirs(PI_PROFILES_DIR)
-    agy_dirs = list_profile_dirs(AGY_PROFILES_DIR)
-    colab_dirs = list_profile_dirs(COLAB_PROFILES_DIR)
+    lanes = load_lanes()
+    web = probe_web_accounts(live=live_web) if lanes["web"] else {"source": "disabled", "accounts": [], "error": None}
+    pi_dirs = list_profile_dirs(PI_PROFILES_DIR) if lanes["pi-oauth"] or lanes["pi-api-key"] else []
+    agy_dirs = list_profile_dirs(AGY_PROFILES_DIR) if lanes["agy"] else []
+    colab_dirs = list_profile_dirs(COLAB_PROFILES_DIR) if lanes["colab"] else []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
         pi_res = [f.result() for f in [ex.submit(probe_pi_profile, d) for d in pi_dirs]]
         agy_res = [f.result() for f in [ex.submit(probe_agy_profile, d, live_agy_quota) for d in agy_dirs]]
         colab_res = [f.result() for f in [ex.submit(probe_colab_profile, d, live_colab, resolve_colab_emails) for d in colab_dirs]]
 
-    env_api_slots = read_env_gemini_api_key_slots()
-    env_gemini_key = bool(os.environ.get("GEMINI_API_KEY"))
+    if not lanes["pi-oauth"]:
+        for p in pi_res:
+            p["oauthReady"] = False
+    if not lanes["pi-api-key"]:
+        for p in pi_res:
+            p["apiReady"] = False
+    env_api_slots = read_env_gemini_api_key_slots() if lanes["pi-api-key"] else []
+    env_gemini_key = bool(os.environ.get("GEMINI_API_KEY")) if lanes["pi-api-key"] else False
     extra_key_files = (
         sorted(p.stem for p in PI_API_KEYS_DIR.glob("*.key") if p.stat().st_size > 10)
         if PI_API_KEYS_DIR.is_dir()
         else []
     )
-    pi_auth_api_profs = [p["profile"] for p in pi_res if p["apiReady"]]
-    total_api_keys_configured = len(env_api_slots) + len(
-        [p for p in pi_auth_api_profs if f"api{re.sub(r'[^0-9]', '', p)}" not in {s["slot"] for s in env_api_slots}]
-    )
-
     web_ultra = [a for a in web.get("accounts", []) if a.get("isUltra")]
-    all_emails: list[str] = []
-    for src in (
-        [a.get("email") for a in web_ultra],
-        [a.get("email") for a in agy_res if a.get("signedIn")],
-        [a.get("email") for a in colab_res if a.get("hasAdc")],
-        [a.get("email") for a in pi_res if a.get("oauthReady")],
-    ):
-        for em in src:
-            if em and em not in all_emails:
-                all_emails.append(em)
-
     all_profile_names = sorted(
         {p["profile"] for p in pi_res} | {a["profile"] for a in agy_res} | {c["profile"] for c in colab_res},
         key=profile_sort_key,
     )
-    target_ultra_count = max(
-        len(web_ultra),
-        len(all_emails),
-        len(all_profile_names),
-        total_api_keys_configured,
-        sum(1 for p in pi_res if p["oauthReady"]),
-        sum(1 for a in agy_res if a["signedIn"]),
-        sum(1 for c in colab_res if c["hasAdc"]),
-    )
+    target_ultra_count = len(web_ultra)
     expected_profiles = list(all_profile_names)
-    idx = 0
-    while len(expected_profiles) < target_ultra_count:
-        cand = f"gemini{idx}"
-        if cand not in expected_profiles:
-            expected_profiles.append(cand)
-        idx += 1
-    expected_profiles.sort(key=profile_sort_key)
 
-    pi_by = {p["profile"]: p for p in pi_res}
-    agy_by = {a["profile"]: a for a in agy_res}
-    colab_by = {c["profile"]: c for c in colab_res}
-
-    setup_gaps = _compute_setup_gaps(
-        web_ultra=web_ultra,
-        all_emails=all_emails,
-        expected_profiles=expected_profiles,
-        target_ultra_count=target_ultra_count,
-        env_api_slots=env_api_slots,
-        total_api_keys_configured=total_api_keys_configured,
-        pi_by=pi_by,
-        agy_by=agy_by,
-        colab_by=colab_by,
-    )
+    setup_gaps = [
+        {"service": "agy", "profile": a["profile"], "reason": "Configured profile is not authenticated"}
+        for a in agy_res if not a.get("signedIn")
+    ] + [
+        {"service": "colab", "profile": c["profile"], "reason": "Configured profile has no ADC credentials"}
+        for c in colab_res if not c.get("hasAdc")
+    ]
 
     ready_pi_api = [s["slot"] for s in env_api_slots if s["ready"] and not s["cooledDown"]]
     for p in pi_res:
@@ -641,7 +536,7 @@ def run_survey(
     llm_workers, compute_workers = _build_worker_boxes(
         expected_profiles=expected_profiles,
         env_api_slots=env_api_slots,
-        pi_res=pi_res,
+        pi_res=pi_res if lanes["pi-oauth"] else [],
         agy_res=agy_res,
         colab_res=colab_res,
         now_ts=now_ts,
@@ -649,6 +544,7 @@ def run_survey(
 
     report = {
         "ts": now_ts,
+        "lanes": lanes,
         "targetUltraCount": target_ultra_count,
         "expectedProfiles": expected_profiles,
         "web": web,
@@ -661,13 +557,13 @@ def run_survey(
         "llmWorkers": llm_workers,
         "computeWorkers": compute_workers,
         "prioritySummary": {
-            "tier1_webUiMaxSlots": len(web_ultra) * MAX_WORKERS_PER_ACCOUNT,
+            "tier1_webUiMaxSlots": None,
             "tier1_webUltraAccounts": len(web_ultra),
             "tier2a_piApiKeyReady": ready_pi_api,
             "tier2b_piOAuthReady": ready_pi_oauth,
             "tier3_agyQuotaReady": ready_agy,
             "colabReaper": colab_reaper_status(),
-            "tier3_agyAllowedNow": len(ready_pi_api) == 0 and len(ready_pi_oauth) == 0 and not env_gemini_key,
+            "tier3_agyAllowedNow": True,
             "colabReadyAccounts": ready_colab,
             "colabMaxHighMemVms": len(ready_colab) * DEFAULT_MAX_HM_PER_COLAB_ACCT,
             "colabTotalComputeUnits": round(total_cu, 2),
@@ -682,73 +578,16 @@ def run_survey(
 
 
 def print_survey_human(rep: dict[str, Any]) -> None:
-    """Print a concise, human-readable multi-resource survey and setup-gap summary."""
-    ps = rep["prioritySummary"]
-    print("=== MULTI-RESOURCE FLEET STARTUP SURVEY ===")
-    print(f"Discovered Ultra account target: {rep['targetUltraCount']} ({', '.join(rep['expectedProfiles'])})\n")
-
-    web = rep["web"]
-    print(f"[Lane A — ALWAYS ON] Gemini Web UI (source={web['source']}):")
-    if web.get("error"):
-        print(f"  note: {web['error']}")
-    for a in web.get("accounts", []):
-        em = a.get("email") or "(email cached)"
-        q = (
-            f" 5h={a.get('pct5h')}% wk={a.get('pctWeekly')}%"
-            if (a.get("pct5h") is not None or a.get("pctWeekly") is not None)
-            else (f" tracked={a.get('trackedWorkers')}" if a.get("trackedWorkers") is not None else "")
-        )
-        print(f"  u/{a['acct']}: {a['plan']} | {em} | max_workers={a['maxWorkers']}{q}")
-    print(f"  => Max concurrent Web UI slots: {ps['tier1_webUiMaxSlots']} across {ps['tier1_webUltraAccounts']} Ultra account(s)\n")
-
-    print("[Lane B1 — IN PARALLEL WITH WEB UI] pi CLI (Gemini API Key + 3P Ultra OAuth AT THE SAME TIME):")
-    api_slots = rep.get("piApiEnvSlots", [])
-    print(f"  Packed ~/.env API keys ($100/mo AI Studio promo each): {len(api_slots)}/{rep['targetUltraCount']}")
-    for s in api_slots:
-        st = f"COOLDOWN({s['cooldownSec']}s)" if s["cooledDown"] else "READY"
-        print(f"    {s['slot']:8s} ({s['envVar']}): {st}")
-    print("  pi 3P Ultra OAuth profiles ($100/mo x 12mo separate from Web UI & agy):")
-    for p in rep["pi"]:
-        oauth_s = f"COOLDOWN({p['oauthCooldownSec']}s)" if p["oauthCooledDown"] else ("READY" if p["oauthReady"] else f"MISSING({p['oauthReason']})")
-        print(f"    {p['profile']:8s}: pi-oauth={oauth_s}")
-    print()
-
-    print("[Lane B2 — IN PARALLEL WITH WEB UI AFTER B1 EXHAUSTED] agy CLI (1 Worker Per Account):")
-    for a in rep["agy"]:
-        if not a["signedIn"]:
-            print(f"  {a['profile']:8s}: NOT_SIGNED_IN ({a.get('statusErr')})")
-        else:
-            wk = "?" if a["weeklyRemainingPct"] is None else f"{a['weeklyRemainingPct']}%"
-            fh = "disabled/?" if a["fiveHourRemainingPct"] is None else f"{a['fiveHourRemainingPct']}%"
-            rst = f" reset={a['weeklyReset']}" if a.get("weeklyReset") else ""
-            print(f"  {a['profile']:8s}: {a['email'] or '?':30s} | Gemini wk={wk:>6s} 5h={fh:>10s}{rst}")
-    print(f"  => agy fallback currently permitted: {ps['tier3_agyAllowedNow']} (ready w/ quota: {ps['tier3_agyQuotaReady']})\n")
-
-    print("[Offload Compute — NON-PMU ONLY, ZERO STANDBY] Multi-Account Colab High-Mem Farm:")
-    reaper = ps.get("colabReaper") or {}
-    print(f"  Auto-reaper timer: {'RUNNING (pid=' + str(reaper.get('pid')) + ', idle=' + str(reaper.get('idleSecs')) + 's)' if reaper.get('running') else 'STOPPED'}")
-    for c in rep["colab"]:
-        if not c["hasAdc"]:
-            print(f"  {c['profile']:8s}: NO_ADC")
-        elif c.get("liveErr"):
-            print(f"  {c['profile']:8s}: ADC_OK (live check err: {c['liveErr']})")
-        else:
-            bal = "?" if c["balanceUnits"] is None else f"{c['balanceUnits']:.1f} CU"
-            act = "?" if c["activeVms"] is None else f"{c['activeVms']}/{c['maxHmVms']} VMs"
-            em = f" ({c['email']})" if c.get("email") else ""
-            print(f"  {c['profile']:8s}: {bal:>11s} | active={act} | rate={c['usageRatePerHr']}/hr{em}")
-    print(f"  => Ready Colab accounts: {len(ps['colabReadyAccounts'])} (up to {ps['colabMaxHighMemVms']} high-mem VMs, {ps['colabTotalComputeUnits']} total CU)\n")
-
-    gaps = rep["setupGaps"]
-    if not gaps:
-        print("ALL ACCOUNTS FULLY CONFIGURED ACROSS ALL 5 RESOURCES.")
-    else:
-        print(f"=== SETUP GAPS DETECTED ({len(gaps)} action(s) available) ===")
-        by_svc: dict[str, list[dict[str, str]]] = {}
-        for g in gaps:
-            by_svc.setdefault(g["service"], []).append(g)
-        for svc, items in by_svc.items():
-            print(f"\n[{svc}] ({len(items)} missing/expired):")
-            for it in items:
-                print(f"  - {it['reason']}")
-                print(f"    Run: {it['command']}")
+    """Print discovered resources without inferring cross-lane account matches."""
+    print("=== INDEPENDENT RESOURCE INVENTORY ===")
+    web = rep.get("web") or {}
+    print(f"Web (source={web.get('source', 'unknown')}):")
+    for account in web.get("accounts", []):
+        print(f"  u/{account.get('acct')}: {account.get('plan', 'Unknown')} (concurrency unknown)")
+    for service in ("pi", "agy", "colab"):
+        profiles = rep.get(service) or []
+        print(f"{service}: {len(profiles)} configured profile(s)")
+        for profile in profiles:
+            print(f"  {profile.get('profile')}")
+    print(f"Gemini API slots: {len(rep.get('piApiEnvSlots') or [])}")
+    print(f"Configured resource setup gaps: {len(rep.get('setupGaps') or [])}")

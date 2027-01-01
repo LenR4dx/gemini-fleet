@@ -2953,8 +2953,7 @@ const ZF_ENTERPRISE = (() => {
     }
 
     const ps = res.prioritySummary || {};
-    const targetN = Number(res.targetUltraCount || 0);
-    const expectedProfs = Array.isArray(res.expectedProfiles) ? res.expectedProfiles : [];
+    const lanes = res.lanes || {};
     const gaps = Array.isArray(res.setupGaps) ? res.setupGaps : [];
     if (res.ts) {
       const ageSec = Math.max(0, Math.floor(Date.now() / 1000) - Number(res.ts));
@@ -2981,9 +2980,6 @@ const ZF_ENTERPRISE = (() => {
       const lbl = s.cooledDown ? `${s.slot} (${Math.ceil((s.cooldownSec || 0) / 60)}m)` : s.slot;
       apiChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: `${s.envVar} (${s.source || '~/.env'}) — ${s.cooledDown ? 'cooldown' : 'READY'}`, text: lbl }));
     }
-    for (let i = apiSlots.length; i < targetN; i++) {
-      apiChips.appendChild(el('span', { className: 'zf-rchip miss', title: `Missing GOOGLE_GEMINI_API_KEY_${i} in ~/.env ($100/mo AI Studio promo)`, text: `api${i} ✕` }));
-    }
     resGridEl.appendChild(
       el(
         'div',
@@ -2992,7 +2988,7 @@ const ZF_ENTERPRISE = (() => {
           'div',
           { className: 'zf-res-hdr' },
           el('div', { className: 'zf-res-title' }, el('span', { text: 'pi · Gemini API Keys' }), el('span', { className: 'zf-lane-tag b1', text: 'Lane B1' })),
-          el('span', { className: 'zf-res-sub', text: `${apiReadyCount}/${targetN || apiSlots.length} READY · $100/mo ea` })
+          el('span', { className: 'zf-res-sub', text: lanes['pi-api-key'] === false ? 'DISABLED' : `${apiReadyCount}/${apiSlots.length} READY` })
         ),
         apiChips
       )
@@ -3003,7 +2999,7 @@ const ZF_ENTERPRISE = (() => {
     const piBy = Object.fromEntries(piList.map((p) => [p.profile, p]));
     const oauthReadyCount = piList.filter((p) => p.oauthReady && !p.oauthCooledDown).length;
     const oauthChips = el('div', { className: 'zf-res-chips' });
-    for (const prof of expectedProfs.length ? expectedProfs : piList.map((p) => p.profile)) {
+    for (const prof of piList.map((p) => p.profile)) {
       const p = piBy[prof];
       if (!p || !p.oauthReady) {
         oauthChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: OAuth missing/expired (7-day Google AI Ultra OAuth)`, text: `${shortProf(prof)} ✕` }));
@@ -3021,7 +3017,7 @@ const ZF_ENTERPRISE = (() => {
           'div',
           { className: 'zf-res-hdr' },
           el('div', { className: 'zf-res-title' }, el('span', { text: 'pi · 3P Ultra OAuth' }), el('span', { className: 'zf-lane-tag b1', text: 'Lane B1' })),
-          el('span', { className: 'zf-res-sub', text: `${oauthReadyCount}/${targetN || piList.length} READY · $100/mo × 12m` })
+          el('span', { className: 'zf-res-sub', text: lanes['pi-oauth'] === false ? 'DISABLED' : `${oauthReadyCount}/${piList.length} READY` })
         ),
         oauthChips
       )
@@ -3033,7 +3029,7 @@ const ZF_ENTERPRISE = (() => {
     const agyActive = Boolean(ps.tier3_agyAllowedNow);
     const agyQuotaCount = agyList.filter((a) => a.hasGeminiQuota).length;
     const agyChips = el('div', { className: 'zf-res-chips' });
-    for (const prof of expectedProfs.length ? expectedProfs : agyList.map((a) => a.profile)) {
+    for (const prof of agyList.map((a) => a.profile)) {
       const a = agyBy[prof];
       if (!a || !a.signedIn) {
         agyChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: agy CLI not signed in`, text: `${shortProf(prof)} ✕` }));
@@ -3058,7 +3054,7 @@ const ZF_ENTERPRISE = (() => {
             el('span', { text: 'agy CLI · Multi-Account' }),
             el('span', { className: `zf-lane-tag ${agyActive ? 'b2-active' : 'b2-held'}`, text: agyActive ? 'Lane B2 · ACTIVE' : 'Lane B2 · HELD' })
           ),
-          el('span', { className: 'zf-res-sub', text: `${agyQuotaCount}/${targetN || agyList.length} w/ Gemini wk` })
+          el('span', { className: 'zf-res-sub', text: lanes.agy === false ? 'DISABLED' : `${agyQuotaCount}/${agyList.length} w/ Gemini quota` })
         ),
         agyChips
       )
@@ -3068,10 +3064,9 @@ const ZF_ENTERPRISE = (() => {
     const colabList = Array.isArray(res.colab) ? res.colab : [];
     const colabBy = Object.fromEntries(colabList.map((c) => [c.profile, c]));
     const totalActiveVms = colabList.reduce((acc, c) => acc + (Number(c.activeVms) || 0), 0);
-    const maxHmVms = Number(ps.colabMaxHighMemVms || colabList.filter((c) => c.hasAdc).length * 5);
     const totalCu = Number(ps.colabTotalComputeUnits || 0);
     const colabChips = el('div', { className: 'zf-res-chips' });
-    for (const prof of expectedProfs.length ? expectedProfs : colabList.map((c) => c.profile)) {
+    for (const prof of colabList.map((c) => c.profile)) {
       const c = colabBy[prof];
       if (!c || !c.hasAdc) {
         colabChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: Colab ADC login missing — click Setup Gaps for command`, text: `${shortProf(prof)} NO ADC` }));
@@ -3079,10 +3074,9 @@ const ZF_ENTERPRISE = (() => {
         colabChips.appendChild(el('span', { className: 'zf-rchip warn', title: `${prof}: ${c.liveErr}`, text: `${shortProf(prof)} ERR` }));
       } else {
         const act = Number(c.activeVms || 0);
-        const maxv = Number(c.maxHmVms || 5);
         const cls = act > 0 ? 'cu-busy' : 'cu';
-        const tip = `${prof}${c.email ? ' (' + c.email + ')' : ''} · ${Number(c.balanceUnits || 0).toFixed(1)} CU · ${act}/${maxv} hm VMs · rate ${c.usageRatePerHr || 0}/hr`;
-        colabChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: tip, text: `${shortProf(prof)} ${formatCu(c.balanceUnits)} · ${act}/${maxv}` }));
+        const tip = `${prof}${c.email ? ' (' + c.email + ')' : ''} · ${formatCu(c.balanceUnits)} CU · ${act} active · rate ${c.usageRatePerHr == null ? '?' : c.usageRatePerHr}/hr`;
+        colabChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: tip, text: `${shortProf(prof)} ${formatCu(c.balanceUnits)} · ${act} active` }));
       }
     }
     resGridEl.appendChild(
@@ -3093,7 +3087,7 @@ const ZF_ENTERPRISE = (() => {
           'div',
           { className: 'zf-res-hdr' },
           el('div', { className: 'zf-res-title' }, el('span', { text: 'Colab · High-Mem Compute' }), el('span', { className: 'zf-lane-tag compute', text: 'Non-PMU' })),
-          el('span', { className: 'zf-res-sub', text: `${totalActiveVms}/${maxHmVms} hm VMs · ${formatCu(totalCu)} CU` })
+          el('span', { className: 'zf-res-sub', text: lanes.colab === false ? 'DISABLED' : `${totalActiveVms} active · ${formatCu(totalCu)} CU` })
         ),
         colabChips
       )

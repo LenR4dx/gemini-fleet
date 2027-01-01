@@ -1,5 +1,11 @@
 # gemini-fleet
 
+# Development status for heterogeneous accounts
+
+Mixed Consumer and Enterprise routing and stable account identity are not yet verified. Do not use mixed-account mutations until those safeguards are complete. Subscription, model access, concurrency, quotas and compute capacity vary by account; the historical Ultra-oriented figures below are not guarantees.
+
+Resource lanes are independent. Use `python3 fleet_resources.py lane` to inspect settings and `python3 fleet_resources.py lane pi-oauth disable` or `python3 fleet_resources.py lane pi-api-key disable` to persistently disable optional lanes. AGY does not require Pi or an API key. The Colab reaper only stops sessions recorded as Fleet-provisioned; older sessions without an ownership record are preserved. Enterprise requests default to `ASK`, and the watcher does not automatically approve Enterprise requests.
+
 Multi-account, multi-resource Google AI Ultra coding & compute fleet orchestrator with a **Single-Tab Dark Telemetry Dashboard**, **100% zero-tab direct GraphQL / `batchexecute` control**, **simultaneous multi-lane LLM dispatch**, and a **strict zero-standby Google Colab High-Mem compute farm**.
 
 ---

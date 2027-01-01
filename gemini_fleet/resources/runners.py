@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .lanes import load_lanes
+
 import argparse
 import concurrent.futures
 import json
@@ -93,6 +95,8 @@ def run_pi_session(
     json_mode: bool = False,
 ) -> dict[str, Any]:
     """Run a non-interactive ``pi`` session via 3P Ultra OAuth (``oauth``) or Gemini API key (``api-key``)."""
+    if not load_lanes().get(f"pi-{mode}", False):
+        return {"ok": False, "error": "resource_lane_disabled"}
     provider = "google-ai-ultra" if mode == "oauth" else "google"
     use_model = model or (DEFAULT_PI_OAUTH_MODEL if mode == "oauth" else DEFAULT_PI_API_MODEL)
     env = os.environ.copy()
@@ -167,28 +171,16 @@ def run_agy_session(
     timeout_s: int = 1800,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Run an isolated commandline ``agy`` session (Stage B2 — refused while Stage B1 ``pi`` credits remain)."""
-    if not force:
-        pi_profs = [probe_pi_profile(d) for d in list_profile_dirs(PI_PROFILES_DIR)]
-        env_api = [s["slot"] for s in read_env_gemini_api_key_slots() if not s["cooledDown"]]
-        avail_api = env_api + [p["profile"] for p in pi_profs if p["apiReady"] and not p["apiCooledDown"]]
-        avail_oauth = [p["profile"] for p in pi_profs if p["oauthReady"] and not p["oauthCooledDown"]]
-        if avail_api or avail_oauth or os.environ.get("GEMINI_API_KEY"):
-            return {
-                "ok": False,
-                "refused": "priority_policy",
-                "error": (
-                    "Refused to spend Lane-B2 commandline `agy` quota while Lane-B1 `pi` credits remain "
-                    f"(pi-api-key={avail_api}, pi-oauth={avail_oauth}). Exhaust pi API & 3P OAuth first "
-                    "or pass --force to override."
-                ),
-            }
+    """Run an isolated commandline ``agy`` session independently of other resource lanes."""
+    if not load_lanes()["agy"]:
+        return {"ok": False, "error": "resource_lane_disabled"}
+    _ = force  # Retained for CLI compatibility; it does not bypass permissions or quotas.
     pdir = AGY_PROFILES_DIR / profile
     if not pdir.is_dir():
         return {"ok": False, "error": f"agy profile dir missing: {pdir}"}
     use_model = model or DEFAULT_AGY_MODEL
     cmd = [
-        agy_bin(), "--no-server", "--dangerously-skip-permissions",
+        agy_bin(), "--no-server",
         "--model", use_model, "--output-format", "json", "-p", prompt,
     ]
     t0 = time.time()
@@ -241,7 +233,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     plan: list[dict[str, Any]] = []
 
     lane_a_targets: list[dict[str, Any]] = []
-    if not args.skip_web and ps["tier1_webUltraAccounts"] > 0:
+    if not args.skip_web and survey.get("web", {}).get("accounts"):
         try:
             r = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "gemini_backend.py"), "list-free", "--json"],
@@ -258,9 +250,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         lane_b_targets.append({"lane": "B1_pi-api-key", "service": "pi-api-key", "profile": p})
     for p in ps["tier2b_piOAuthReady"]:
         lane_b_targets.append({"lane": "B1_pi-oauth", "service": "pi-oauth", "profile": p})
-    if not lane_b_targets and not survey["envGeminiApiKey"]:
-        for p in ps["tier3_agyQuotaReady"]:
-            lane_b_targets.append({"lane": "B2_agy", "service": "agy", "profile": p})
+    for p in ps["tier3_agyQuotaReady"]:
+        lane_b_targets.append({"lane": "B2_agy", "service": "agy", "profile": p})
 
     a_idx, b_idx = 0, 0
     b_cap = len(lane_b_targets) * max(1, args.max_queue_per_profile)

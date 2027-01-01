@@ -34,41 +34,11 @@ from .probes import pi_auth_check, probe_agy_profile, probe_colab_profile, resol
 from .profiles import agy_env, write_email_hint
 
 RESOURCE_CATALOG: list[dict[str, str]] = [
-    {
-        "lane": "Lane A (ALWAYS ON)",
-        "name": "Gemini Web UI (gemini.google.com)",
-        "pool": "Web UI Ultra Task allowance (slow-burn; nearly impossible to exhaust)",
-        "limits": f"Up to {MAX_WORKERS_PER_ACCOUNT} concurrent Task workers / Ultra account (~7.8 GiB RAM & 20 GiB / 471k inodes shared per account VM)",
-        "setup": "Sign each Ultra account into your attached Chrome window + enable chrome://inspect/#remote-debugging",
-    },
-    {
-        "lane": "Lane B1 (PARALLEL w/ Lane A)",
-        "name": "pi CLI via Google AI Ultra 3P OAuth (google-ai-ultra)",
-        "pool": "$100/month free credit x 12 months per Ultra account (separate from Web UI & agy; 7-day OAuth renewal)",
-        "limits": "Isolated --agent-dir ~/.pi/profiles/<name>; runs concurrently with Web UI & API keys",
-        "setup": "fleet_resources.py login pi-oauth <profile>",
-    },
-    {
-        "lane": "Lane B1 (PARALLEL w/ Lane A)",
-        "name": "pi CLI via Gemini API Key (google / AI Studio)",
-        "pool": "ANOTHER free $100/month promo credit per account (AI Studio: Cloud Billing + non-recurring $5 + link to new API key + accept promo)",
-        "limits": f"Packed in {ENV_FILE} (chmod 600) as GOOGLE_GEMINI_API_KEY_0..N-1 (indices independent of Chrome /u/K/)",
-        "setup": f"Append GOOGLE_GEMINI_API_KEY_<i>=<key> to {ENV_FILE}",
-    },
-    {
-        "lane": "Lane B2 (PARALLEL w/ Lane A after B1 exhausted)",
-        "name": "Commandline agy CLI (Antigravity)",
-        "pool": "Direct Antigravity 5h + weekly quota (separate from Web UI & pi; guarded fail-closed until B1 pools deplete)",
-        "limits": "1 isolated worker per account (HOME=~/.agy/profiles/<name>, --no-server)",
-        "setup": "fleet_resources.py login agy <profile>",
-    },
-    {
-        "lane": "Compute Offload (PARALLEL, NON-PMU ONLY)",
-        "name": "Google Colab High-Mem Farm (--high-mem)",
-        "pool": "~2,500-5,000 Compute Units/month per Ultra account (expires monthly; strict ZERO-STANDBY billing with 15s auto-reaper)",
-        "limits": f"Up to ~{DEFAULT_MAX_HM_PER_COLAB_ACCT}x 8-core / 50 GB RAM / 226 GB disk hm VMs per account (0.26 CU/hr; NEVER for hardware PMU!)",
-        "setup": "fleet_resources.py login colab <profile> (ignore gcloud's harmless quota-project warning)",
-    },
+    {"lane": "Web", "name": "Gemini Web", "pool": "Account-dependent", "limits": "Concurrency and capabilities require verification", "setup": "Attach an authenticated browser"},
+    {"lane": "Pi OAuth", "name": "Pi OAuth", "pool": "Optional", "limits": "Provider-dependent", "setup": "Configure only if needed"},
+    {"lane": "Gemini API", "name": "Gemini API keys", "pool": "Optional", "limits": "Provider-dependent", "setup": "Configure only if needed"},
+    {"lane": "AGY", "name": "Antigravity CLI", "pool": "Profile-dependent", "limits": "Server-enforced", "setup": "Authenticate each desired profile"},
+    {"lane": "Colab", "name": "Colab compute", "pool": "Profile-dependent", "limits": "Usage may consume compute units", "setup": "Configure desired profiles only"},
 ]
 
 
@@ -156,16 +126,16 @@ def cmd_login(args: argparse.Namespace) -> int:
             pdir.mkdir(parents=True, exist_ok=True)
             pdir.chmod(0o700)
         if svc == "pi-oauth":
-            cmd = [pi_bin(), "--agent-dir", str(pdir), "auth", "login", "google-ai-ultra"]
+            cmd = [pi_bin(), "auth", "login", "google-ai-ultra"]
             if args.no_browser:
                 cmd.append("--no-browser")
         else:
-            cmd = [pi_bin(), "--agent-dir", str(pdir), "auth", "login", "google", "--api-key"]
+            cmd = [pi_bin(), "auth", "login", "google", "--api-key"]
         print(f"# Isolated {svc} login for profile '{prof}' ({pdir}):")
-        print(shlex.join(cmd))
+        print(f"PI_CODING_AGENT_DIR={shlex.quote(str(pdir))} {shlex.join(cmd)}")
         if args.print_only:
             return 0
-        rc = subprocess.call(cmd)
+        rc = subprocess.call(cmd, env={**os.environ, "PI_CODING_AGENT_DIR": str(pdir)})
         if rc == 0:
             if args.email:
                 write_email_hint(pdir, args.email)
@@ -217,164 +187,53 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def build_onboarding_plan(survey: dict[str, Any], prereqs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Construct a structured step-by-step setup plan across all 5 resource lanes."""
-    script_ref = f"python3 {REPO_ROOT / 'fleet_resources.py'}"
-    panel_ref = f"python3 {REPO_ROOT / 'gemini_panel.py'}"
-    expected = survey.get("expectedProfiles") or ["gemini0"]
-    pi_by = {p["profile"]: p for p in survey.get("pi", [])}
-    agy_by = {a["profile"]: a for a in survey.get("agy", [])}
-    colab_by = {c["profile"]: c for c in survey.get("colab", [])}
-    web_ultra = [a for a in survey.get("web", {}).get("accounts", []) if a.get("isUltra")]
-    api_slots = survey.get("piApiEnvSlots", [])
+    """Report each independently configured resource without inventing profiles."""
+    web = survey.get("web", {})
+    accounts = web.get("accounts") or []
+    pi = survey.get("pi") or []
+    agy = survey.get("agy") or []
+    colab = survey.get("colab") or []
+    slots = survey.get("piApiEnvSlots") or []
 
-    steps: list[dict[str, Any]] = []
-    missing_tools = [t for t in prereqs if not t["installed"]]
-    steps.append({
-        "step": 1,
-        "title": "Install prerequisites & enable Chrome remote debugging",
-        "ready": len(missing_tools) == 0,
-        "actions": [f"{t['name']}: {t['installHint']} ({t['purpose']})" for t in missing_tools]
-        or ["All required binaries and Chrome DevToolsActivePort are ready."],
-    })
-    steps.append({
-        "step": 2,
-        "title": "Sign Google AI Ultra accounts into Chrome Gemini Web UI (Lane A: 15 workers/account)",
-        "ready": len(web_ultra) >= max(1, survey.get("targetUltraCount", 1)),
-        "actions": [
-            "Open https://gemini.google.com/u/0/app in Chrome and sign into every Ultra account (profile avatar -> Add another account).",
-            "Workspace Business accounts redirect to enterprise.gemini.google.com. Stay on that tab; Fleet detects it. Run: python3 gemini_backend.py surface",
-            "Attach ONCE: agent-browser --session gemini-pool --auto-connect (click Allow in Chrome; never re-run --auto-connect after connecting).",
-            "Disable Chrome's download popup at chrome://settings/downloads ('Show downloads when they're done' -> OFF).",
-            f"Verify accounts & quotas: python3 {REPO_ROOT / 'gemini_backend.py'} quota",
-        ],
-    })
+    def lane(step: int, title: str, profiles: list[dict[str, Any]], key: str) -> dict[str, Any]:
+        missing = [p["profile"] for p in profiles if not p.get(key)]
+        status = "OPTIONAL" if not profiles else ("NEEDS AUTHENTICATION" if missing else "READY")
+        return {"step": step, "title": title, "status": status, "ready": not missing,
+                "missingProfiles": missing, "actions": [f"Authenticate configured profile {p}" for p in missing]}
 
-    missing_pi_oauth = [p for p in expected if p not in pi_by or not pi_by[p].get("oauthReady")]
-    steps.append({
-        "step": 3,
-        "title": "Log into pi 3P Ultra OAuth ($100/mo x 12mo separate pool — Lane B1)",
-        "ready": len(missing_pi_oauth) == 0 and len(expected) > 0,
-        "missingProfiles": missing_pi_oauth,
-        "actions": [f"{script_ref} login pi-oauth {p}" for p in missing_pi_oauth]
-        or [f"All {len(expected)} pi-oauth profiles are authenticated and ready."],
-    })
-
-    target_n = max(1, survey.get("targetUltraCount", 1))
-    missing_api = max(0, target_n - len(api_slots))
-    steps.append({
-        "step": 4,
-        "title": "Add packed Gemini API keys to ~/.env ($100/mo AI Studio promo each — Lane B1)",
-        "ready": missing_api == 0,
-        "actions": (
-            [
-                "For each Ultra account: open https://aistudio.google.com -> add Cloud Billing -> fund with non-recurring $5 -> link billing to a new API key -> accept the $100/mo promo popup.",
-                f"Store packed keys in {ENV_FILE} (chmod 600 {ENV_FILE}) as GOOGLE_GEMINI_API_KEY_0 .. GOOGLE_GEMINI_API_KEY_{target_n - 1}.",
-            ]
-            if missing_api > 0
-            else [f"All {len(api_slots)}/{target_n} packed Gemini API key slots are configured in {ENV_FILE}."]
-        ),
-    })
-
-    missing_agy = [p for p in expected if p not in agy_by or not agy_by[p].get("signedIn")]
-    steps.append({
-        "step": 5,
-        "title": "Log into isolated multi-account agy CLI profiles (Lane B2 fallback)",
-        "ready": len(missing_agy) == 0 and len(expected) > 0,
-        "missingProfiles": missing_agy,
-        "actions": [f"{script_ref} login agy {p}" for p in missing_agy]
-        or [f"All {len(expected)} agy CLI profiles are signed in."],
-    })
-
-    missing_colab = [p for p in expected if p not in colab_by or not colab_by[p].get("hasAdc")]
-    steps.append({
-        "step": 6,
-        "title": "Log into isolated per-account Colab ADC profiles (Compute Offload, Non-PMU, Zero-Standby)",
-        "ready": len(missing_colab) == 0 and len(expected) > 0,
-        "missingProfiles": missing_colab,
-        "actions": (
-            [
-                "# Ignore gcloud's harmless 'Cannot find a quota project to add to ADC' warning — do NOT run set-quota-project!",
-                *[f"{script_ref} login colab {p}" for p in missing_colab],
-            ]
-            if missing_colab
-            else [f"All {len(expected)} Colab ADC profiles are configured."]
-        ),
-    })
-
-    reaper_running = bool(colab_reaper_status().get("running"))
-    steps.append({
-        "step": 7,
-        "title": "Mount Single-Tab Fleet Control Panel & arm 15s zero-standby Colab auto-reaper",
-        "ready": reaper_running,
-        "actions": [
-            f"{panel_ref} --session gemini-pool inject --seed --wait-secs 3",
-            f"{script_ref} colab reaper-start --idle-secs 60 --interval 15",
-            f"{script_ref} onboard --mark-complete",
-        ],
-    })
-
+    web_status = "READY" if web.get("source") == "live_quota" and accounts else "UNKNOWN"
+    steps = [
+        {"step": 1, "title": "Local prerequisites", "status": "READY" if all(t.get("installed") for t in prereqs if t.get("name") in ("agent-browser", "chrome-devtools")) else "NEEDS AUTHENTICATION", "ready": True, "actions": []},
+        {"step": 2, "title": "Gemini Web accounts", "status": web_status, "ready": web_status == "READY", "actions": [f"{len(accounts)} account(s) discovered; identities and concurrency require verification."]},
+        lane(3, "Pi OAuth profiles", pi, "oauthReady"),
+        {"step": 4, "title": "Gemini API keys", "status": "READY" if slots else "OPTIONAL", "ready": True, "actions": []},
+        lane(5, "Antigravity profiles", agy, "signedIn"),
+        lane(6, "Colab profiles", colab, "hasAdc"),
+        {"step": 7, "title": "Dashboard and compute reaper", "status": "OPTIONAL", "ready": True, "actions": ["Start the reaper only for Fleet-owned runtimes after reviewing its scope."]},
+    ]
+    steps[0]["ready"] = steps[0]["status"] == "READY"
+    lanes = survey.get("lanes") or {}
+    for step, lane_name in ((2, "web"), (3, "pi-oauth"), (4, "pi-api-key"), (5, "agy"), (6, "colab")):
+        if lanes.get(lane_name) is False:
+            steps[step - 1].update(status="DISABLED", ready=True, missingProfiles=[], actions=[])
     return {
-        "onboardingComplete": is_onboarding_complete(),
-        "resourceCatalog": RESOURCE_CATALOG,
-        "prerequisites": prereqs,
-        "targetUltraCount": survey.get("targetUltraCount", 0),
-        "expectedProfiles": expected,
-        "steps": steps,
+        "onboardingComplete": is_onboarding_complete(), "resourceCatalog": RESOURCE_CATALOG,
+        "prerequisites": prereqs, "targetUltraCount": survey.get("targetUltraCount", 0),
+        "expectedProfiles": survey.get("expectedProfiles") or [], "steps": steps,
         "setupGapsCount": len(survey.get("setupGaps", [])),
     }
 
 
 def _print_onboarding_human(plan: dict[str, Any], survey: dict[str, Any]) -> None:
-    print("=" * 78)
-    print("GEMINI-FLEET — MULTI-RESOURCE INVENTORY & GUIDED LOGIN ONBOARDING")
-    print("=" * 78)
-    print(f"First-run onboarding marked complete: {plan['onboardingComplete']}\n")
-
-    print("1. ALL FIVE COORDINATED RESOURCE LANES (4 Separate LLM Pools + Cloud Compute):")
-    for idx, res in enumerate(plan["resourceCatalog"], 1):
-        print(f"   [{idx}] {res['lane']} — {res['name']}")
-        print(f"       Pool:   {res['pool']}")
-        print(f"       Limits: {res['limits']}")
-        print(f"       Setup:  {res['setup']}")
-    print()
-
-    print("2. LOCAL PREREQUISITES:")
-    for t in plan["prerequisites"]:
-        mark = "OK  " if t["installed"] else "MISS"
-        print(f"   [{mark}] {t['name']:16s} {t['path'] or t['installHint']}")
-    print()
-
-    print("3. CURRENT PER-ACCOUNT READINESS MATRIX:")
-    expected = plan["expectedProfiles"]
-    pi_by = {p["profile"]: p for p in survey.get("pi", [])}
-    agy_by = {a["profile"]: a for a in survey.get("agy", [])}
-    colab_by = {c["profile"]: c for c in survey.get("colab", [])}
-    web_n = survey["prioritySummary"]["tier1_webUltraAccounts"]
-    api_n = len(survey.get("piApiEnvSlots", []))
-    print(f"   Web UI Ultra logins detected: {web_n} ({web_n * MAX_WORKERS_PER_ACCOUNT} max concurrent tasks)")
-    print(f"   Packed ~/.env Gemini API keys: {api_n}/{max(1, survey['targetUltraCount'])}")
-    print(f"   {'Profile':10s} {'pi-OAuth':10s} {'agy CLI':10s} {'Colab ADC':12s} Email")
-    print("   " + "-" * 64)
-    for prof in expected:
-        po = "READY" if (pi_by.get(prof) or {}).get("oauthReady") else "MISSING"
-        ag = "READY" if (agy_by.get(prof) or {}).get("signedIn") else "MISSING"
-        cb_d = colab_by.get(prof) or {}
-        cb = f"{cb_d['balanceUnits']:.0f} CU" if cb_d.get("hasAdc") and cb_d.get("balanceUnits") is not None else ("READY" if cb_d.get("hasAdc") else "MISSING")
-        em = (agy_by.get(prof) or {}).get("email") or cb_d.get("email") or (pi_by.get(prof) or {}).get("email") or "-"
-        print(f"   {prof:10s} {po:10s} {ag:10s} {cb:12s} {em}")
-    print()
-
-    print("4. STEP-BY-STEP SETUP WALKTHROUGH:")
-    for st in plan["steps"]:
-        badge = "DONE" if st["ready"] else "TODO"
-        print(f"   Step {st['step']} [{badge}]: {st['title']}")
-        for act in st["actions"]:
-            print(f"      -> {act}")
-    print()
-    if plan["setupGapsCount"] == 0:
-        print("All discovered accounts are configured across all 5 resource lanes!")
-    else:
-        print(f"{plan['setupGapsCount']} setup gap(s) remaining. Run `python3 {REPO_ROOT / 'fleet_resources.py'} onboard --interactive` to step through logins interactively.")
+    print("GEMINI FLEET — INDEPENDENT RESOURCE INVENTORY")
+    for step in plan["steps"]:
+        print(f"[{step['status']}] {step['title']}")
+        for action in step.get("actions", []):
+            print(f"  {action}")
+    for service in ("pi", "agy", "colab"):
+        names = [p.get("profile") for p in survey.get(service, [])]
+        print(f"{service}: {', '.join(names) if names else 'optional; none configured'}")
+    print(f"Setup gaps in configured resources: {plan['setupGapsCount']}")
 
 
 def cmd_onboard(args: argparse.Namespace) -> int:

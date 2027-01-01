@@ -18,11 +18,16 @@ from .colab import cmd_colab
 from .onboard import cmd_login, cmd_onboard
 from .probes import print_survey_human, run_survey
 from .runners import cmd_dispatch, read_prompt, run_agy_session, run_pi_session
+from .lanes import LANES, load_lanes, set_lane
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Multi-Resource Fleet Orchestrator (Web UI, pi OAuth/API, agy, Colab)")
     sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    p_lanes = sub.add_parser("lane", help="Show or change persistent resource lane settings")
+    p_lanes.add_argument("service", nargs="?", choices=LANES)
+    p_lanes.add_argument("state", nargs="?", choices=("enable", "disable"))
 
     p_ob = sub.add_parser("onboard", help="First-time resource overview, prerequisite check & guided login walkthrough")
     p_ob.add_argument("--interactive", action="store_true", help="Interactively run each missing login step-by-step")
@@ -58,14 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.add_argument("--timeout", type=int, default=1800)
     p_pi.add_argument("--json-mode", action="store_true")
 
-    p_agy = sub.add_parser("run-agy", help="Run an isolated commandline agy session (Stage B2 fallback)")
+    p_agy = sub.add_parser("run-agy", help="Run an isolated commandline agy session")
     p_agy.add_argument("profile")
     p_agy.add_argument("--prompt")
     p_agy.add_argument("--prompt-file")
     p_agy.add_argument("--cwd")
     p_agy.add_argument("--model", default=DEFAULT_AGY_MODEL)
     p_agy.add_argument("--timeout", type=int, default=1800)
-    p_agy.add_argument("--force", action="store_true", help="Override Lane-B1 pi-first priority guard")
+    p_agy.add_argument("--force", action="store_true", help="Deprecated compatibility option; does not bypass permissions or quotas")
 
     p_dp = sub.add_parser("dispatch", help="Parallel multi-lane job dispatcher (Lane A Web UI + Lane B1 pi -> Lane B2 agy)")
     p_dp.add_argument("--jobs", required=True)
@@ -98,6 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.subcmd == "lane":
+        if bool(args.service) != bool(args.state):
+            print("Specify both a service and enable/disable, or neither to list lanes.", file=sys.stderr)
+            return 2
+        print(json.dumps(set_lane(args.service, args.state == "enable") if args.service else load_lanes(), indent=2))
+        return 0
     if args.subcmd == "onboard":
         return cmd_onboard(args)
     if args.subcmd == "survey":

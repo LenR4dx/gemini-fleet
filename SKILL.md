@@ -1,7 +1,11 @@
 ---
 name: gemini-fleet
-description: Orchestrate multi-account Google AI Ultra coding & compute fleets across FIVE coordinated resources with a Single-Tab Fleet Control Panel: (1) Gemini Web UI (`gemini.google.com`) across all `/u/<K>/` accounts from ONE single tab via 100% direct same-origin GraphQL & batchexecute APIs (up to 15 concurrent Task workers/Ultra account, always maxed first); (2) `pi` CLI via Gemini API keys (`--provider google`, packed `~/.env` `GOOGLE_GEMINI_API_KEY_0..N-1`, $100/mo AI Studio promo); (3) `pi` CLI via Google AI Ultra 3P OAuth (`--provider google-ai-ultra`, $100/mo x 12m separate pool); (4) commandline `agy` CLI multi-account OAuth (isolated `HOME=~/.agy/profiles/<name>`, fallback ONLY after Stage B1 `pi` pools exhaust); and (5) multi-account Google Colab High-Mem compute offload farm (full merged `colab-offload` protocol: shapes/costs/limits, detached long jobs, container gotchas, and strict zero-standby billing with automatic 15s background reaper; NEVER for hardware-PMU runs). On first invocation, lays out all 5 resources to the user and steps them through setting up all logins.
+description: Discover and orchestrate configured Gemini Web, Antigravity and Colab resources while respecting account isolation and verified capabilities.
 ---
+
+# Current heterogeneous-account safety constraints
+
+This development branch does not yet provide verified stable account identity or automatic mixed-surface routing. Do not create, poll, cancel, or delete mixed-account tasks until identity isolation is implemented and verified. Treat model and quota information as unknown unless verified for that account. Do not infer Ultra, fixed worker limits, billing credits, or matching profiles from another lane. Use `python3 fleet_resources.py lane` to inspect enabled resources; optional Pi OAuth and API lanes can be disabled independently. AGY works without those lanes. Do not automatically approve Enterprise requests or stop Colab sessions without verified Fleet ownership. The older Ultra-specific instructions below describe the original workflow and do not override these constraints.
 
 # Gemini Fleet — Multi-Resource AI Ultra & Colab Compute Orchestrator
 
