@@ -32,7 +32,7 @@ from ..config import (
     pi_bin,
 )
 from .colab import _refresh_panel_resources
-from .probes import probe_pi_profile, run_survey
+from .probes import discover_agy_models, probe_pi_profile, run_survey
 from .profiles import (
     QUOTA_ERR_RE,
     agy_env,
@@ -178,7 +178,20 @@ def run_agy_session(
     pdir = AGY_PROFILES_DIR / profile
     if not pdir.is_dir():
         return {"ok": False, "error": f"agy profile dir missing: {pdir}"}
-    use_model = model or DEFAULT_AGY_MODEL
+    catalog = discover_agy_models(pdir)
+    ids = [entry["id"] for entry in catalog["models"]]
+    if catalog["status"] != "DISCOVERED":
+        return {"ok": False, "service": "agy", "profile": profile, "error": "model_catalog_unavailable"}
+    if model and model not in ids:
+        return {"ok": False, "service": "agy", "profile": profile, "error": "model_not_in_profile_catalog", "models": ids}
+    if model:
+        use_model = model
+    elif DEFAULT_AGY_MODEL in ids:
+        use_model = DEFAULT_AGY_MODEL
+    else:
+        use_model = next((candidate for candidate in ids if candidate.startswith("gemini-")), None)
+        if not use_model:
+            return {"ok": False, "service": "agy", "profile": profile, "error": "no_gemini_model_in_profile_catalog"}
     cmd = [
         agy_bin(), "--no-server",
         "--model", use_model, "--output-format", "json", "-p", prompt,

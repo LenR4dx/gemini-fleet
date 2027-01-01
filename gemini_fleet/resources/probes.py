@@ -179,6 +179,22 @@ def probe_pi_profile(profile_dir: Path) -> dict[str, Any]:
     }
 
 
+def discover_agy_models(profile_dir: Path) -> dict[str, Any]:
+    """Read the profile's current model catalog without assuming entitlements."""
+    try:
+        r = subprocess.run([agy_bin(), "models"], env=agy_env(profile_dir), capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return {"status": "UNKNOWN", "models": []}
+        models = []
+        for line in r.stdout.splitlines():
+            fields = line.strip().split("\t", 1)
+            if len(fields) == 2 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]*", fields[0]):
+                models.append({"id": fields[0], "label": fields[1].strip()[:120]})
+        return {"status": "DISCOVERED" if models else "UNKNOWN", "models": models}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "UNKNOWN", "models": []}
+
+
 def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, Any]:
     name = profile_dir.name
     env = agy_env(profile_dir)
@@ -221,6 +237,7 @@ def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, 
             pass
 
     cd, cd_rem = is_cooled_down("agy", name)
+    model_info = discover_agy_models(profile_dir) if signed_in and check_quota else {"status": "UNKNOWN", "models": []}
     exhausted = (weekly_rem is not None and weekly_rem <= 0.0) or (five_h_rem is not None and five_h_rem <= 0.0)
     quota_status = "EXHAUSTED" if exhausted else ("UNKNOWN" if weekly_rem is None else "READY")
     return {
@@ -234,6 +251,8 @@ def probe_agy_profile(profile_dir: Path, check_quota: bool = True) -> dict[str, 
         "weeklyReset": weekly_reset,
         "hasGeminiQuota": signed_in and quota_status == "READY" and not cd,
         "quotaStatus": quota_status,
+        "modelsStatus": model_info["status"],
+        "availableModels": model_info["models"],
         "cooledDown": cd,
         "cooldownSec": int(cd_rem),
     }

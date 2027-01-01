@@ -14,6 +14,30 @@ from gemini_fleet.resources.profiles import read_env_gemini_api_key_slots, resol
 
 
 class ResourcesAndColabTests(unittest.TestCase):
+    def test_agy_model_catalog_is_profile_specific_and_unknown_on_failure(self) -> None:
+        from gemini_fleet.resources import probes
+        with tempfile.TemporaryDirectory() as td:
+            profile = pathlib.Path(td) / "gemini2"
+            with mock.patch.object(probes.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="gemini-fast\tFast\ngemini-high\tHigh\n")) as run:
+                data = probes.discover_agy_models(profile)
+            self.assertEqual(data["status"], "DISCOVERED")
+            self.assertEqual([m["id"] for m in data["models"]], ["gemini-fast", "gemini-high"])
+            self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(profile))
+            with mock.patch.object(probes.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
+                self.assertEqual(probes.discover_agy_models(profile)["status"], "UNKNOWN")
+
+    def test_agy_rejects_unavailable_model_before_execution(self) -> None:
+        from gemini_fleet.resources import runners
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "profile").mkdir()
+            with mock.patch.object(runners, "AGY_PROFILES_DIR", pathlib.Path(td)), \
+                 mock.patch.object(runners, "load_lanes", return_value={"agy": True}), \
+                 mock.patch.object(runners, "discover_agy_models", return_value={"status": "DISCOVERED", "models": [{"id": "gemini-available"}]}), \
+                 mock.patch.object(runners, "_run_pgroup") as execute:
+                result = runners.run_agy_session("profile", "test", model="gemini-missing")
+            self.assertEqual(result["error"], "model_not_in_profile_catalog")
+            execute.assert_not_called()
+
     def test_resource_lane_settings_persist_independently(self) -> None:
         from gemini_fleet.resources import lanes
         with tempfile.TemporaryDirectory() as td, \
@@ -395,6 +419,7 @@ class ResourcesAndColabTests(unittest.TestCase):
             prof_dir.mkdir()
             with (
                 mock.patch.object(runners_mod, "AGY_PROFILES_DIR", tdp),
+                mock.patch.object(runners_mod, "discover_agy_models", return_value={"status": "DISCOVERED", "models": [{"id": "gemini-test"}]}),
                 mock.patch.object(runners_mod, "record_worker_state"),
                 mock.patch.object(runners_mod, "_run_pgroup", return_value=(0, "ok", "")) as run,
                 mock.patch.object(runners_mod, "_refresh_panel_resources") as m_ref,
@@ -402,6 +427,7 @@ class ResourcesAndColabTests(unittest.TestCase):
                 res = runners_mod.run_agy_session("gemini0", "hi", force=True)
             self.assertTrue(res["ok"])
             self.assertNotIn("--dangerously-skip-permissions", run.call_args.args[0])
+            self.assertIn("gemini-test", run.call_args.args[0])
             self.assertEqual(m_ref.call_count, 2)
             self.assertEqual(m_ref.call_args_list[0].kwargs, {"async_bg": True})
             self.assertEqual(m_ref.call_args_list[1].kwargs, {"async_bg": True, "min_interval_s": 0.0})

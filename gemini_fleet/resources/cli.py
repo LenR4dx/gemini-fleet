@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agy.add_argument("--prompt")
     p_agy.add_argument("--prompt-file")
     p_agy.add_argument("--cwd")
-    p_agy.add_argument("--model", default=DEFAULT_AGY_MODEL)
+    p_agy.add_argument("--model", help="Model ID from this profile's catalog (default selects an available Gemini model)")
     p_agy.add_argument("--timeout", type=int, default=1800)
     p_agy.add_argument("--force", action="store_true", help="Deprecated compatibility option; does not bypass permissions or quotas")
 
