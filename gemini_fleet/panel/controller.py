@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import re
 import subprocess
 import sys
@@ -433,6 +434,27 @@ def cmd_sync_dashboard(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_watch_dashboard(args: argparse.Namespace) -> int:
+    """Periodically synchronize the mounted panel, with only one watcher per state dir."""
+    if not math.isfinite(args.interval) or args.interval < 60:
+        print(json.dumps({"ok": False, "error": "interval_must_be_at_least_60_seconds"}))
+        return 1
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / "identity_dashboard_watch.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"ok": False, "error": "dashboard_watcher_already_running"}))
+            return 1
+        try:
+            while True:
+                cmd_sync_dashboard(args)
+                sys.stdout.flush()
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            return 0
+
+
 def cmd_eject(args: argparse.Namespace) -> int:
     ab_eval(
         "(() => { window.__ZED_FLEET_PANEL__?.destroy?.(); location.reload(); return 'reloading'; })()",
@@ -469,6 +491,11 @@ def build_parser() -> argparse.ArgumentParser:
     pb = sub.add_parser("sync-dashboard", help="Sync identity-bound accounts and workers to the mounted panel")
     pb.add_argument("--refresh-resources", action="store_true")
     pb.set_defaults(func=cmd_sync_dashboard)
+
+    pw = sub.add_parser("watch-dashboard", help="Refresh the identity-bound dashboard until interrupted")
+    pw.add_argument("--interval", type=float, default=120.0, help="Seconds between refreshes (minimum 60)")
+    pw.add_argument("--refresh-resources", action="store_true")
+    pw.set_defaults(func=cmd_watch_dashboard)
 
     pe = sub.add_parser("eject", help="Destroy the panel and reload native Gemini Web UI")
     pe.set_defaults(func=cmd_eject)

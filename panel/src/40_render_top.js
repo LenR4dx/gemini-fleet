@@ -190,6 +190,9 @@
     );
     if (state.identityMode) {
       topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#fbbf24' }, text: 'Read-only · use Fleet CLI for actions' }));
+      const age = state.lastQuotaPollTs ? Math.max(0, Math.floor((Date.now() - state.lastQuotaPollTs) / 1000)) : null;
+      topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: age === null || age > 300 ? '#f87171' : '#94a3b8' },
+        text: age === null ? 'Not synchronized' : `Updated ${age}s ago` }));
     }
 
     const pills = el('div', { className: 'zf-pills' });

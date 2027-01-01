@@ -272,6 +272,16 @@ def colab_list_sessions(profile_dir: Path | None) -> list[str]:
     return list(colab_session_instances(profile_dir))
 
 
+def stop_owned_colab_session(profile_dir: Path | None, session: str, env: dict[str, str]) -> bool:
+    """Report failure conservatively; the caller retains the ownership record for recovery."""
+    try:
+        result = subprocess.run(colab_base_cmd(profile_dir) + ["stop", "-s", session],
+                                env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _refresh_panel_resources(*, async_bg: bool = False, min_interval_s: float = 4.0) -> None:
     panel_py = REPO_ROOT / "gemini_panel.py"
     if not panel_py.is_file():
@@ -375,10 +385,8 @@ def reap_idle_colab_vms(
 
         live_instances = colab_session_instances(pdir)
         live_sessions = list(live_instances)
-        live_set = set(live_sessions)
-        for akey in list(activity.keys()):
-            if akey.startswith(f"{prof_name}:") and akey.split(":", 1)[1] not in live_set:
-                drop_colab_activity(prof_name, akey.split(":", 1)[1])
+        # An empty session list can mean a failed CLI query, not confirmed
+        # shutdown. Keep ownership records until a stop is confirmed.
 
         cenv = colab_env(pdir) if pdir is not None else os.environ.copy()
         for sname in live_sessions:
@@ -495,18 +503,16 @@ def reap_idle_colab_vms(
                     live_fp.append([prof_name, sname, True])
                     continue
 
-            r = subprocess.run(
-                colab_base_cmd(pdir) + ["stop", "-s", sname],
-                env=cenv,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            drop_colab_activity(prof_name, sname)
+            current_instance = colab_session_instances(pdir).get(sname)
+            stopped = current_instance == act_rec["instanceId"] and stop_owned_colab_session(pdir, sname, cenv)
+            if stopped:
+                drop_colab_activity(prof_name, sname)
+            else:
+                live_fp.append([prof_name, sname, False])
             stopped_now.append({
                 "profile": prof_name,
                 "session": sname,
-                "ok": r.returncode == 0,
+                "ok": stopped,
                 "idleSecsThreshold": idle_secs,
             })
 
@@ -722,8 +728,18 @@ def cmd_colab(args: argparse.Namespace) -> int:
                 },
             )
             if not getattr(args, "keep", False) and fleet_owned:
-                subprocess.run(colab_base_cmd(pdir) + ["stop", "-s", args.session], env=cenv, capture_output=True, text=True, timeout=60)
-                drop_colab_activity(args.profile, args.session)
+                # A session name can be reused while a job is running. Never stop a
+                # replacement runtime based only on the identity seen at startup.
+                current_instance = colab_session_instances(pdir).get(args.session)
+                if current_instance == ownership["instanceId"] and stop_owned_colab_session(pdir, args.session, cenv):
+                    drop_colab_activity(args.profile, args.session)
+                else:
+                    touch_colab_activity(args.profile, args.session, busy=False)
+                    record_worker_state(wid, {"kind": "ERROR", "statusLine": "Runtime shutdown unconfirmed", "pid": None})
+                    err_txt += "\nFleet could not confirm runtime shutdown; ownership retained for recovery.\n"
+                    scrubbed_err = scrub_colab_output(err_txt)
+                    if rc == 0:
+                        rc = 1
             else:
                 touch_colab_activity(args.profile, args.session, busy=False)
         # Emit completed job stdout/stderr BEFORE best-effort panel refresh so slow surveys can never drop output.

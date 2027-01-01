@@ -14,6 +14,17 @@ from gemini_fleet.resources.profiles import read_env_gemini_api_key_slots, resol
 
 
 class ResourcesAndColabTests(unittest.TestCase):
+    def test_interrupted_cli_run_cleans_up_process_group(self) -> None:
+        from gemini_fleet.resources import runners
+        proc = mock.Mock(pid=12345)
+        proc.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+        with mock.patch.object(runners.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(runners.os, "killpg") as kill:
+            with self.assertRaises(KeyboardInterrupt):
+                runners._run_pgroup(["agy"], cwd=None, env={}, timeout_s=30)
+        kill.assert_called_once_with(12345, runners.signal.SIGKILL)
+        self.assertEqual(proc.communicate.call_count, 2)
+
     def test_agy_model_catalog_is_profile_specific_and_unknown_on_failure(self) -> None:
         from gemini_fleet.resources import probes
         with tempfile.TemporaryDirectory() as td:
@@ -163,6 +174,57 @@ class ResourcesAndColabTests(unittest.TestCase):
             self.assertEqual(len(stopped_calls), 1)
             self.assertIn("hm_stale", stopped_calls[0])
             self.assertNotIn("hm_live", stopped_calls[0])
+
+    def test_failed_shutdown_keeps_owned_session_for_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = pathlib.Path(td) / "gemini0"
+            profile.mkdir()
+            (profile / "sessions.json").write_text('{"owned": {"name": "owned", "running": true}}')
+            with (
+                mock.patch.object(colab_mod, "colab_session_instances", return_value={"owned": "instance"}),
+                mock.patch.object(colab_mod, "load_active_workers", return_value={}),
+                mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value={"gemini0:owned": {"owned": True, "instanceId": "instance"}}),
+                mock.patch.object(colab_mod, "drop_colab_activity") as drop,
+                mock.patch.object(colab_mod, "stop_owned_colab_session", return_value=False),
+            ):
+                stopped = colab_mod.reap_idle_colab_vms([profile], idle_secs=0, force_stop=False, push_panel=False)
+            self.assertEqual(len(stopped), 1)
+            self.assertFalse(stopped[0]["ok"])
+            drop.assert_not_called()
+
+    def test_unavailable_session_list_preserves_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = pathlib.Path(td) / "gemini0"
+            profile.mkdir()
+            with (
+                mock.patch.object(colab_mod, "colab_session_instances", return_value={}),
+                mock.patch.object(colab_mod, "load_active_workers", return_value={}),
+                mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value={"gemini0:owned": {"owned": True, "instanceId": "instance"}}),
+                mock.patch.object(colab_mod, "drop_colab_activity") as drop,
+            ):
+                self.assertEqual(colab_mod.reap_idle_colab_vms([profile]), [])
+            drop.assert_not_called()
+
+    def test_reaper_rechecks_instance_before_stopping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = pathlib.Path(td) / "gemini0"
+            profile.mkdir()
+            (profile / "sessions.json").write_text('{"owned": {"name": "owned", "running": true}}')
+            with (
+                mock.patch.object(colab_mod, "colab_session_instances", side_effect=[{"owned": "original"}, {"owned": "replacement"}, {}]),
+                mock.patch.object(colab_mod, "load_active_workers", return_value={}),
+                mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value={"gemini0:owned": {"owned": True, "instanceId": "original"}}),
+                mock.patch.object(colab_mod, "drop_colab_activity") as drop,
+                mock.patch.object(colab_mod, "stop_owned_colab_session") as stop,
+            ):
+                stopped = colab_mod.reap_idle_colab_vms([profile], idle_secs=0, force_stop=False, push_panel=False)
+            self.assertEqual(len(stopped), 1)
+            self.assertFalse(stopped[0]["ok"])
+            stop.assert_not_called()
+            drop.assert_not_called()
 
     def test_onboarding_plan_lays_out_all_five_resources_and_seven_steps(self) -> None:
         fake_survey = {

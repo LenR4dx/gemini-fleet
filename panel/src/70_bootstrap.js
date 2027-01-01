@@ -6,6 +6,7 @@
       window.setInterval(() => {
         if (!state.destroyed) {
           preserveScroll(() => {
+            if (state.identityMode) renderTopBar();
             renderAccounts();
             renderSessions();
           });

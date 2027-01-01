@@ -51,7 +51,7 @@ def _run_pgroup(
     env: dict[str, str],
     timeout_s: int,
 ) -> tuple[int, str, str]:
-    """Run ``cmd`` in its own process group and SIGKILL the whole group on timeout (zero orphan zombies)."""
+    """Run in a process group and clean up that group on timeout or interruption."""
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -64,7 +64,7 @@ def _run_pgroup(
     try:
         out, err = proc.communicate(timeout=timeout_s)
         return proc.returncode, out or "", err or ""
-    except subprocess.TimeoutExpired:
+    except BaseException:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except Exception:

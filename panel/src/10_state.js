@@ -47,7 +47,7 @@
     },
     actionQueue: [],                         // { id, type: 'PROVISION_WORKER'|'APPROVE', acct, convId?, name?, createdTs }
     lastAcctActionTs: {},
-    lastQuotaPollTs: saved.lastQuotaPollTs || 0,
+    lastQuotaPollTs: window.__ZED_FLEET_IDENTITY_MODE__ === true ? 0 : (saved.lastQuotaPollTs || 0),
     lastSessionPollTs: saved.lastSessionPollTs || 0,
     drawerKey: null,
     inspectResourceWorker: null,

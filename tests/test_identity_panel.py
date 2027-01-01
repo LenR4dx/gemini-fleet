@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -100,6 +101,21 @@ process.stdout.write(JSON.stringify({out,accounts:state.accounts}));
             result = controller.refresh_all_worker_statuses()
         self.assertEqual(result["unbound"], 1)
         self.assertEqual(scan.call_args.args[0], [workers[0]])
+
+    def test_dashboard_watcher_syncs_then_stops_cleanly(self) -> None:
+        args = argparse.Namespace(session=controller.BROWSER_SESSION, refresh_resources=False, interval=120)
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(controller, "STATE_DIR", Path(td)), \
+             mock.patch.object(controller, "cmd_sync_dashboard", return_value=0) as sync, \
+             mock.patch.object(controller.time, "sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(controller.cmd_watch_dashboard(args), 0)
+        sync.assert_called_once_with(args)
+
+    def test_dashboard_watcher_rejects_excessive_polling(self) -> None:
+        args = argparse.Namespace(interval=5)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(controller, "cmd_sync_dashboard") as sync:
+            self.assertEqual(controller.cmd_watch_dashboard(args), 1)
+        sync.assert_not_called()
 
 
 if __name__ == "__main__":

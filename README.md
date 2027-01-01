@@ -65,7 +65,7 @@ python3 gemini_panel.py inject --seed --no-refresh-statuses
 python3 gemini_panel.py sync-dashboard
 ```
 
-Identity-bound mode is currently a **manually refreshed, read-only view**. It displays accounts across origins and omits legacy sessions whose identity cannot be verified. Manage workers through the CLI and run `sync-dashboard` again to refresh the view. Automatic synchronization and dashboard management actions remain to be implemented.
+Identity-bound mode is currently a **read-only view**. It displays accounts across origins and omits legacy sessions whose identity cannot be verified. Manage workers through the CLI. For automatic updates, run `python3 gemini_panel.py watch-dashboard` in a separate terminal; it refreshes every 120 seconds by default and stops with Ctrl+C. The panel shows the age of the most recent snapshot. Dashboard management actions remain to be implemented.
 
 ## Validation
 
