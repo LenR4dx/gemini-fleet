@@ -171,7 +171,7 @@ def ab_eval(
                 ensure_gemini_tab(session=session, open_if_missing=False, pin=True)
     last_err: Exception | None = None
     effective_stdin = use_stdin or len(js) > 32768
-    cmd = ["agent-browser", "--session", session, "eval"] + (["--stdin"] if effective_stdin else [js])
+    cmd = ["agent-browser", "--session", session, "--json", "eval"] + (["--stdin"] if effective_stdin else [js])
     for attempt in range(retries + 1):
         try:
             with pool_lock():
@@ -185,9 +185,15 @@ def ab_eval(
             if not raw:
                 raise RuntimeError("ab_eval returned empty output; execution outcome is unknown")
             try:
-                val = json.loads(raw)
+                envelope = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise RuntimeError("ab_eval returned invalid JSON; execution outcome is unknown") from exc
+            if not isinstance(envelope, dict) or envelope.get("success") is not True or not isinstance(envelope.get("data"), dict):
+                raise RuntimeError("ab_eval returned an unsuccessful or invalid response; execution outcome is unknown")
+            data = envelope["data"]
+            if data.get("unserializable") is not None or "result" not in data:
+                raise RuntimeError("ab_eval returned an unserializable result; execution outcome is unknown")
+            val = data["result"]
             if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
                 try:
                     return json.loads(val)

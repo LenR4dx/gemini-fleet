@@ -29,6 +29,18 @@ class BrowserOriginGuardTests(unittest.TestCase):
                     self.assertEqual(call.call_count, 1)
                     self.assertEqual(call.call_args.kwargs["stderr"], browser.subprocess.PIPE)
 
+    def test_ab_eval_unwraps_structured_json_and_rejects_failure(self) -> None:
+        with mock.patch.object(browser, "assert_session_daemon_alive"), \
+             mock.patch.object(browser, "read_session_target", return_value=None), \
+             mock.patch.object(browser.subprocess, "check_output", return_value=json.dumps({"success": True, "data": {"result": '{"value":3}'}})) as call:
+            self.assertEqual(browser.ab_eval("test"), {"value": 3})
+            self.assertIn("--json", call.call_args.args[0])
+        with mock.patch.object(browser, "assert_session_daemon_alive"), \
+             mock.patch.object(browser, "read_session_target", return_value=None), \
+             mock.patch.object(browser.subprocess, "check_output", return_value=json.dumps({"success": False, "data": {}})):
+            with self.assertRaisesRegex(RuntimeError, "execution outcome is unknown"):
+                browser.ab_eval("test")
+
     def _setup_live_session(self, tmp: Path, session: str, target_payload: dict | None = None) -> None:
         (tmp / f"{session}.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
         (tmp / f"{session}.sock").write_text("", encoding="utf-8")
@@ -59,7 +71,7 @@ class BrowserOriginGuardTests(unittest.TestCase):
 
             def fake_check_output(cmd, **kwargs):
                 calls.append("eval")
-                return '"ok"'
+                return '{"success":true,"data":{"result":"ok"}}'
 
             with mock.patch.object(browser, "_session_runtime_dirs", return_value=[tmp]), \
                  mock.patch.object(browser, "ensure_gemini_tab", side_effect=fake_ensure), \
