@@ -7,6 +7,8 @@ import fcntl
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -18,6 +20,26 @@ from gemini_fleet.panel import controller
 
 
 class BrowserOriginGuardTests(unittest.TestCase):
+    def test_consumer_task_mutation_is_not_replayed_on_http_failure(self) -> None:
+        from gemini_fleet.js_snippets import GQL_HELPER_JS
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        script = r"""
+global.crypto = require('crypto').webcrypto;
+global.window = {__zedGqlXsrf: {0: {tok: 'synthetic', ts: Date.now()}}, WIZ_global_data: {}};
+global.sessionStorage = {getItem: () => null, setItem: () => {}};
+let calls = 0;
+global.fetch = async () => { calls++; return {type: 'basic', status: 403, ok: false}; };
+const fn = new Function(process.env.FLEET_HELPER + `\nreturn gqlSendTaskTurn;`)();
+fn({acct:0,text:'test',model:'auto',effort:'low'}).then(r => process.stdout.write(JSON.stringify({calls,r})));
+"""
+        result = subprocess.run(["node", "-e", script], env={**os.environ, "FLEET_HELPER": GQL_HELPER_JS},
+                                capture_output=True, text=True, check=True)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["calls"], 1)
+        self.assertEqual(out["r"]["status"], 403)
+        self.assertFalse(out["r"]["ok"])
+
     def test_ab_eval_reports_ambiguous_empty_or_invalid_output_without_retry(self) -> None:
         with mock.patch.object(browser, "assert_session_daemon_alive"), \
              mock.patch.object(browser, "read_session_target", return_value=None):

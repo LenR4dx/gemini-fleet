@@ -2234,7 +2234,7 @@ const ZF_ENTERPRISE = (() => {
     };
     if (convId) reqObj.conversationContinuationIdentifiers = { conversationId: convId.startsWith('c_') ? convId : `c_${convId}` };
     if (isConfirmation) reqObj.isConfirmationResponse = true;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 1; attempt++) {
       const ctrl = new AbortController();
       const tmr = setTimeout(() => ctrl.abort(), 20000);
       try {
@@ -2250,7 +2250,7 @@ const ZF_ENTERPRISE = (() => {
           signal: ctrl.signal,
         });
         if (r.type === 'opaqueredirect') { clearTimeout(tmr); return { ok: false, blocked: 'SORRY_REDIRECT' }; }
-        if ((r.status === 400 || r.status === 403) && attempt === 0) { clearTimeout(tmr); xsrf = await panelGetXsrf(acct, true); continue; }
+        if (!r.ok) { clearTimeout(tmr); return { ok: false, status: r.status, err: `http_${r.status}` }; }
         const reader = r.body.getReader();
         const dec = new TextDecoder();
         let buf = '', chunks = 0, gotRunning = false, gotStreaming = false, outConvId = convId ? convId.replace(/^c_/, '') : null;

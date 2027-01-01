@@ -247,7 +247,7 @@ GQL_HELPER_JS = r"""
     if (isConfirmation) {
       reqObj.isConfirmationResponse = true;
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 1; attempt++) {
       const ctrl = new AbortController();
       const hardTimer = setTimeout(() => ctrl.abort(), 20000);
       try {
@@ -275,10 +275,9 @@ GQL_HELPER_JS = r"""
           clearTimeout(hardTimer);
           return { ok: false, status: resp.status, blocked: `http_${resp.status}` };
         }
-        if ((resp.status === 400 || resp.status === 403) && attempt === 0) {
+        if (!resp.ok) {
           clearTimeout(hardTimer);
-          xsrf = await getGqlXsrf(acct, true);
-          continue;
+          return { ok: false, status: resp.status, err: `http_${resp.status}` };
         }
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
@@ -310,10 +309,6 @@ GQL_HELPER_JS = r"""
         }
         try { reader.cancel(); } catch (_) {}
         clearTimeout(hardTimer);
-        if (attempt === 0 && /persisted|signature|unknown query/i.test(buf)) {
-          const fresh = await discoverGqlSig('graphqlSubscriptionChatTransportSubscription');
-          if (fresh && fresh !== sig) { sig = fresh; continue; }
-        }
         const hasErrors = /"errors"\s*:\s*\[/.test(buf);
         return {
           ok: resp.ok && !hasErrors && (gotRunning || gotStreaming || gotRouted),
