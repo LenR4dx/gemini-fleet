@@ -272,7 +272,57 @@
         renderTopBar();
 
         try {
-          if (act.type === 'APPROVE') {
+          if (isEnterpriseSurface() && (act.type === 'APPROVE' || act.type === 'PROVISION_WORKER')) {
+            if (act.type === 'APPROVE') {
+              const res = await ZF_ENTERPRISE.resumeTask({ taskId: String(act.convId || ''), agentId: act.agentId || '' });
+              state.lastAcctActionTs[acct] = Date.now();
+              addLog(res && res.ok ? 'ok' : 'warn', res && res.ok ? `Resumed Enterprise task ${act.name}.` : `Enterprise resume failed on ${act.name}.`);
+              if (res && res.ok) await pollAllSessions(act.storageKey || `ent:${acct}:${act.convId}`);
+            } else {
+              const initMsg = 'Ready for task assignment — reply "READY".';
+              const res = await ZF_ENTERPRISE.createTask({ prompt: initMsg, model: '4 Neon', effort: 'high', approvalMode: 'AUTO' });
+              state.lastAcctActionTs[acct] = Date.now();
+              if (res && res.ok && res.taskId) {
+                const existingNames = new Set(acctSessions(acct).map((s) => s.name));
+                let idx = 2;
+                let label = `u${acct}`;
+                while (existingNames.has(label)) {
+                  label = `u${acct}_${idx}`;
+                  idx++;
+                }
+                const key = `ent:${acct}:${res.taskId}`;
+                state.sessions[key] = {
+                  acct,
+                  convId: String(res.taskId),
+                  name: label,
+                  title: 'Enterprise worker',
+                  surface: 'enterprise',
+                  storageKey: key,
+                  agentId: res.agentId || '',
+                  kind: 'WORKING',
+                  candState: [1],
+                  respId: null,
+                  stepCount: 1,
+                  lastStep: 'QUEUED',
+                  steps: [],
+                  respTail: 'state=QUEUED',
+                  respFull: '',
+                  dlUrls: [],
+                  zipNames: [],
+                  tsSec: Math.floor(Date.now() / 1000),
+                  lastChangeTs: Math.floor(Date.now() / 1000),
+                  firstSeenTs: Math.floor(Date.now() / 1000),
+                  lastPollTs: Math.floor(Date.now() / 1000),
+                  ackedRespId: null,
+                  draining: false,
+                };
+                persistState();
+                addLog('ok', `Provisioned Enterprise worker ${label} on u/${acct}.`);
+              } else {
+                addLog('warn', `Enterprise provision failed on u/${acct}.`);
+              }
+            }
+          } else if (act.type === 'APPROVE') {
             const chk = await batchRpc(acct, 'hNvQHb', [`c_${act.convId}`, 1, null, 1, [0], [4], null, 1], `/u/${acct}/app/${act.convId}`);
             const cs = chk.parsed?.[0]?.[0]?.[3]?.[0]?.[0]?.[8];
             if (cs && cs[0] === 1) {

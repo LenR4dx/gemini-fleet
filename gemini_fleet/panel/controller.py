@@ -22,6 +22,7 @@ from ..browser import (
     ensure_gemini_tab,
     read_session_target,
 )
+from ..surfaces import SURFACE_CONSUMER, SURFACE_ENTERPRISE, is_allowed_origin, is_fleet_url, state_key
 from ..config import (
     BROWSER_SESSION,
     PANEL_BUNDLE_FILE,
@@ -82,7 +83,14 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             if isinstance(v, dict):
                 conv_state[k] = v
 
-    def build_entry(acct: int, cid: str | None, name: str, project: str | None = None) -> dict[str, Any]:
+    def build_entry(
+        acct: int,
+        cid: str | None,
+        name: str,
+        project: str | None = None,
+        surface: str = SURFACE_CONSUMER,
+        agent_id: str = "",
+    ) -> dict[str, Any]:
         if not cid:
             return {
                 "acct": acct, "convId": None, "name": name, "project": None,
@@ -90,10 +98,12 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
                 "lastStep": "", "lastChangeTs": None, "firstSeenTs": None,
                 "lastPollTs": None, "ackedRespId": None,
             }
-        key = f"{acct}:{cid}"
-        cs = conv_state.get(key, {})
+        key = state_key(acct, cid, surface)
+        cs = conv_state.get(key) or ({} if surface == SURFACE_ENTERPRISE else conv_state.get(f"{acct}:{cid}", {}))
+        if surface != SURFACE_ENTERPRISE and key not in conv_state:
+            cs = conv_state.get(f"{acct}:{cid}", {})
         raw_k = str(cs.get("kind") or "")
-        return {
+        row = {
             "acct": acct, "convId": cid, "name": name,
             "project": project or cs.get("project") or None,
             "kind": _KIND_MAP.get(raw_k, raw_k or "UNKNOWN"),
@@ -110,9 +120,15 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             "lastChangeTs": cs.get("lastChangeTs"),
             "firstSeenTs": cs.get("firstSeenTs"),
             "lastPollTs": cs.get("lastPollTs"),
-            "ackedRespId": acked_map.get(key),
+            "ackedRespId": acked_map.get(key) or acked_map.get(f"{acct}:{cid}"),
             "history": list(cs.get("history") or []),
         }
+        if surface == SURFACE_ENTERPRISE:
+            row["surface"] = SURFACE_ENTERPRISE
+            row["storageKey"] = key
+            if agent_id or cs.get("agentId"):
+                row["agentId"] = str(agent_id or cs.get("agentId") or "")
+        return row
 
     by_slot: dict[tuple[int, str], dict[str, Any]] = {}
     seen_cids: set[tuple[int, str]] = set()
@@ -124,7 +140,10 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             cid = str(raw_cid).replace("c_", "", 1) if raw_cid else None
             name = str(entry.get("name") or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_slot"))
             proj = str(entry["project"]) if cid and entry.get("project") else None
-            by_slot[(acct, name)] = build_entry(acct, cid, name, project=proj)
+            surface = str(entry.get("surface") or SURFACE_CONSUMER)
+            by_slot[(acct, name)] = build_entry(
+                acct, cid, name, project=proj, surface=surface, agent_id=str(entry.get("agentId") or ""),
+            )
             if cid:
                 seen_cids.add((acct, cid))
 
@@ -211,8 +230,8 @@ def cmd_inject(args: argparse.Namespace) -> int:
             "JSON.stringify({ origin: location.origin, href: location.href, ready: document.readyState })",
             session=args.session, use_stdin=True, timeout=30, retries=0,
         )
-        if not isinstance(chk, dict) or chk.get("origin") != "https://gemini.google.com":
-            print(f"Refusing to inject: attached tab is not on https://gemini.google.com ({chk})", file=sys.stderr)
+        if not isinstance(chk, dict) or not is_allowed_origin(str(chk.get("origin") or "")):
+            print(f"Refusing to inject: attached tab is not a Fleet origin ({chk})", file=sys.stderr)
             return 2
 
         if not args.target_url:
@@ -327,7 +346,7 @@ def cmd_sync_resources(args: argparse.Namespace) -> int:
         tgt = read_session_target(args.session)
         if tgt:
             cur_url = str(tgt.get("url") or "").strip()
-            if cur_url and not cur_url.startswith("https://gemini.google.com"):
+            if cur_url and not is_fleet_url(cur_url):
                 print(json.dumps({"ok": False, "skipped": "non_gemini_target", "url": cur_url}))
                 return 0
 

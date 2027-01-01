@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import BROWSER_SESSION, PANEL_SYNC_CHANNEL, pool_lock
+from .surfaces import CONSUMER_ORIGIN, hub_rank, is_fleet_url, parse_fleet_url
 
 
 class BrowserSessionDetachedError(RuntimeError):
@@ -22,10 +23,10 @@ class BrowserSessionDetachedError(RuntimeError):
 
 
 class BrowserWrongOriginError(RuntimeError):
-    """Raised fail-closed when the session target is not on ``https://gemini.google.com``."""
+    """Raised fail-closed when the session target is not a Consumer or Enterprise Gemini tab."""
 
 
-_GEMINI_ORIGIN = "https://gemini.google.com"
+_GEMINI_ORIGIN = CONSUMER_ORIGIN
 
 
 def _session_runtime_dirs() -> list[Path]:
@@ -35,11 +36,6 @@ def _session_runtime_dirs() -> list[Path]:
         Path.home() / ".agent-browser",
         Path("/tmp"),
     ]
-
-
-def _is_gemini_url(url: str) -> bool:
-    u = str(url or "").strip()
-    return u.startswith(_GEMINI_ORIGIN) and "/sorry" not in u
 
 
 def read_session_target(session: str = BROWSER_SESSION) -> dict[str, Any] | None:
@@ -70,6 +66,14 @@ _TRANSIENT_CDP_ERRORS = (
     "Execution context was destroyed",
     "Inspected target navigated",
     "Cannot find context",
+    "Target closed",
+)
+
+_TAB_RECOVERY_TOKENS = (
+    "tab_gone",
+    "No target",
+    "tab not found",
+    "detached target",
     "Target closed",
 )
 
@@ -104,16 +108,17 @@ def ensure_gemini_tab(
     open_if_missing: bool = False,
     pin: bool = True,
 ) -> str:
-    """Ensure ``session`` is bound to a ``https://gemini.google.com`` tab before any ``eval``.
+    """Ensure ``session`` is bound to a Consumer or Enterprise Gemini tab before any ``eval``.
 
     Evaluating JavaScript against an unrelated/throttled tab (e.g., GitHub or ``chrome://``)
     can permanently wedge ``agent-browser``'s single-threaded daemon. Checking ``<session>.target``
-    first costs zero CDP RPCs when already pinned to Gemini, and otherwise switches/pins via
-    ``tab list --json`` before any ``Runtime.evaluate`` is issued.
+    first costs zero CDP RPCs when already pinned to a Fleet origin, and otherwise switches/pins via
+    ``tab list --json`` before any ``Runtime.evaluate`` is issued. A missing Fleet tab still opens
+    the consumer hub; an Enterprise cid is never invented.
     """
     assert_session_daemon_alive(session)
     tgt = read_session_target(session)
-    if tgt and _is_gemini_url(str(tgt.get("url") or "")):
+    if tgt and is_fleet_url(str(tgt.get("url") or "")):
         tid = str(tgt.get("targetId") or tgt.get("tabId") or tgt.get("id") or "").strip()
         if tid and (not pin or bool(tgt.get("pinned"))):
             return tid
@@ -162,7 +167,7 @@ def ab_eval(
         tgt = read_session_target(session)
         if tgt:
             cur_url = str(tgt.get("url") or "").strip()
-            if cur_url and not cur_url.startswith(_GEMINI_ORIGIN):
+            if cur_url and not is_fleet_url(cur_url):
                 ensure_gemini_tab(session=session, open_if_missing=False, pin=True)
     last_err: Exception | None = None
     effective_stdin = use_stdin or len(js) > 32768
@@ -269,26 +274,25 @@ def find_hub_tab_target(session: str = BROWSER_SESSION) -> str | None:
         tabs = ab_tab_list(session=session)
     except Exception:
         return None
-    best: tuple[int, str] | None = None
+    prefer = ""
+    try:
+        current = read_session_target(session)
+        prefer = parse_fleet_url(str((current or {}).get("url") or "")).surface
+    except Exception:
+        prefer = ""
+    best: tuple[tuple[int, int], str] | None = None
     for t in tabs:
         url = str(t.get("url") or "")
-        if not _is_gemini_url(url):
-            continue
         ref = str(t.get("targetId") or t.get("tabId") or t.get("id") or "").strip()
         if not ref:
             continue
-        title = str(t.get("title") or "")
-        keep = str(t.get("keep") or "")
-        if "Gemini Fleet Control Panel" in title:
-            rank = 4
-        elif keep == "live":
-            rank = 3
-        elif url.rstrip("/") in ("https://gemini.google.com/u/0/app", "https://gemini.google.com/app"):
-            rank = 2
-        else:
-            rank = 1
-        if best is None or rank > best[0]:
-            best = (rank, ref)
+        rank = hub_rank(url, str(t.get("title") or ""), str(t.get("keep") or ""))
+        if rank <= 0:
+            continue
+        same = 1 if prefer and parse_fleet_url(url).surface == prefer else 0
+        score = (rank, same)
+        if best is None or score > best[0]:
+            best = (score, ref)
     return best[1] if best is not None else None
 
 
@@ -318,13 +322,18 @@ def check_hub_and_sorry_gate(
       if (location.hostname.includes('google.com') && location.pathname.startsWith('/sorry')) {
         return JSON.stringify({ ...info, blocked: 'sorry_page' });
       }
-      if (location.origin !== 'https://gemini.google.com') {
+      const origin = location.origin;
+      const allowed = origin === 'https://gemini.google.com'
+        || origin === 'https://enterprise.gemini.google.com'
+        || origin === 'https://enterprise.gemini.cloud.google';
+      if (!allowed) {
         return JSON.stringify({ ...info, blocked: 'wrong_origin' });
       }
       if (document.readyState !== 'complete' || !window.WIZ_global_data?.SNlM0e) {
         return JSON.stringify({ ...info, reloading: true });
       }
-      return JSON.stringify({ ...info, ok: true });
+      const surface = origin === 'https://gemini.google.com' ? 'consumer' : 'enterprise';
+      return JSON.stringify({ ...info, ok: true, surface });
     })()"""
     while True:
         try:
@@ -351,7 +360,7 @@ def check_hub_and_sorry_gate(
             msg = str(exc)
             if any(tok in msg for tok in _CDP_UNREACHABLE_TOKENS):
                 return {"blocked": "cdp_unreachable", "err": msg}
-            if auto_rebind and not rebound and "tab_gone" in msg:
+            if auto_rebind and not rebound and any(tok in msg for tok in _TAB_RECOVERY_TOKENS):
                 rebound = True
                 hub_ref = find_hub_tab_target(session=session)
                 if hub_ref:

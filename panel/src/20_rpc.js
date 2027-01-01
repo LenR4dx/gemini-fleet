@@ -195,7 +195,64 @@
     };
   }
 
+  function applyEnterprisePoll(sess, mapped) {
+    const panelKind = String((mapped && mapped.panelKind) || 'IDLE');
+    const kind = panelKind === 'WORKING' ? 'WORKING' : panelKind === 'APPROVAL' ? 'APPROVAL' : panelKind === 'ERROR' ? 'ERROR' : 'IDLE';
+    sess.surface = 'enterprise';
+    sess.kind = kind;
+    sess.candState = mapped.candState || (kind === 'WORKING' ? [1] : [2]);
+    sess.respId = mapped.respId || sess.respId || null;
+    sess.stepCount = Number(mapped.stepCount || 0);
+    sess.lastStep = String(mapped.lastStep || '');
+    sess.respTail = String(mapped.respTail || '');
+    if (mapped.promptHead) sess.promptHead = String(mapped.promptHead).slice(0, 200);
+    if (mapped.agentId) sess.agentId = String(mapped.agentId);
+    sess.lastPollTs = Math.floor(Date.now() / 1000);
+    sess.err = null;
+  }
+
+  async function scanEnterpriseQuota() {
+    if (state.busy.quotaScan || state.destroyed) return;
+    state.busy.quotaScan = true;
+    state.busy.currentOp = 'Updating Enterprise quota…';
+    renderTopBar();
+    try {
+      const report = await ZF_ENTERPRISE.quotaReport();
+      const acct = Number(report.authuser || 0);
+      const prev = state.accounts[acct] || {};
+      for (const k of Object.keys(state.accounts)) {
+        if (Number(k) !== acct) delete state.accounts[k];
+      }
+      state.accounts[acct] = {
+        acct,
+        email: null,
+        gaiaId: null,
+        surface: 'enterprise',
+        tier: null,
+        planLabel: 'Enterprise',
+        isDasher: false,
+        hasPools: false,
+        pools: {},
+        quotaNote: 'Enterprise · server-enforced quota',
+        reasons: Array.isArray(report.reasons) ? report.reasons : [],
+        targetWorkers: typeof prev.targetWorkers === 'number' ? prev.targetWorkers : acctSessions(acct).length,
+        lastQuotaTs: Date.now(),
+        err: report.error || null,
+      };
+      state.lastQuotaPollTs = Date.now();
+      persistState();
+      addLog('ok', 'Refreshed Enterprise quota (server-enforced).');
+    } catch (e) {
+      addLog('err', `Enterprise quota error: ${e}`);
+    } finally {
+      state.busy.quotaScan = false;
+      state.busy.currentOp = '';
+      renderAll();
+    }
+  }
+
   async function scanAllQuotas(maxProbe = 15) {
+    if (isEnterpriseSurface()) return scanEnterpriseQuota();
     if (state.busy.quotaScan || state.captchaGate.active) return;
     state.busy.quotaScan = true;
     state.busy.currentOp = 'Updating quotas…';
@@ -386,6 +443,13 @@
   async function fetchSessionFullHistory(key, maxTurns = 20) {
     const s = state.sessions[key];
     if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
+    if (s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId)))) {
+      try {
+        const got = await ZF_ENTERPRISE.getTask({ taskId: String(s.convId), agentId: s.agentId || '' });
+        if (got && got.ok && got.mapped) applyEnterprisePoll(s, got.mapped);
+      } catch (_) {}
+      return;
+    }
     try {
       const r = await batchRpc(
         s.acct,
@@ -487,9 +551,22 @@
       for (let i = 0; i < targets.length; i++) {
         if (state.captchaGate.active || state.destroyed) break;
         const s = targets[i];
-        const key = `${s.acct}:${s.convId}`;
-        if (!state.sessions[key]) continue;
+        const legacyKey = `${s.acct}:${s.convId}`;
+        const key = s.storageKey || (s.surface === 'enterprise' ? `ent:${s.acct}:${s.convId}` : legacyKey);
+        if (!state.sessions[key] && !state.sessions[legacyKey]) continue;
         try {
+          const enterpriseSession = s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId || '')));
+          if (enterpriseSession) {
+            const got = await ZF_ENTERPRISE.getTask({ taskId: String(s.convId), agentId: s.agentId || '' });
+            const prevKind = s.kind;
+            if (!(got && got.ok && got.mapped)) throw new Error((got && got.error) || 'enterprise_poll_failed');
+            applyEnterprisePoll(s, got.mapped);
+            touchedAccts.add(s.acct);
+            if (s.kind === 'APPROVAL') newlyApprovals.push(s);
+            if (prevKind !== s.kind && prevKind !== 'UNKNOWN') {
+              addLog(s.kind === 'ERROR' || s.kind === 'APPROVAL' ? 'warn' : 'info', `${s.name} (Enterprise u/${s.acct}): ${prevKind} -> ${s.kind}`);
+            }
+          } else {
           const r = await batchRpc(
             s.acct,
             'hNvQHb',
@@ -507,6 +584,7 @@
               s.kind === 'DONE+DL' ? 'ok' : s.kind === 'ZOMBIE' || s.kind === 'APPROVAL' ? 'warn' : 'info',
               `${s.name} (u/${s.acct}): ${prevKind} -> ${s.kind}${s.lastStep ? ' · ' + s.lastStep.slice(0, 65) : ''}`
             );
+          }
           }
         } catch (e) {
           if (/CAPTCHA|SORRY|429/.test(String(e))) break;

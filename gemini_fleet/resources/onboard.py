@@ -242,6 +242,7 @@ def build_onboarding_plan(survey: dict[str, Any], prereqs: list[dict[str, Any]])
         "ready": len(web_ultra) >= max(1, survey.get("targetUltraCount", 1)),
         "actions": [
             "Open https://gemini.google.com/u/0/app in Chrome and sign into every Ultra account (profile avatar -> Add another account).",
+            "Workspace Business accounts redirect to enterprise.gemini.google.com. Stay on that tab; Fleet detects it. Run: python3 gemini_backend.py surface",
             "Attach ONCE: agent-browser --session gemini-pool --auto-connect (click Allow in Chrome; never re-run --auto-connect after connecting).",
             "Disable Chrome's download popup at chrome://settings/downloads ('Show downloads when they're done' -> OFF).",
             f"Verify accounts & quotas: python3 {REPO_ROOT / 'gemini_backend.py'} quota",

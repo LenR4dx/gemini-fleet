@@ -40,13 +40,24 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
 
+    from ..enterprise import current_surface, scan_items
+    from ..surfaces import SURFACE_ENTERPRISE, item_surface
+
+    ambient = current_surface()
+    ent_items = [it for it in items if item_surface(it, ambient) == SURFACE_ENTERPRISE]
+    con_items = [it for it in items if item_surface(it, ambient) != SURFACE_ENTERPRISE]
+    all_results: list[dict[str, Any]] = scan_items(ent_items) if ent_items else []
+    items = con_items
+    if not items:
+        all_results.sort(key=lambda r: str(r.get("name") or ""))
+        return all_results
+
     by_acct: dict[int, list[dict[str, Any]]] = {}
     for it in items:
         by_acct.setdefault(int(it["acct"]), []).append(it)
     accts_sorted = sorted(by_acct.keys())
     max_per_acct_chunk = max(1, min(6, int(12000 // max(spacing_ms, 250))))
     max_acct_len = max((len(v) for v in by_acct.values()), default=0)
-    all_results: list[dict[str, Any]] = []
 
     for chunk_start in range(0, max_acct_len, max_per_acct_chunk):
         chunk_by_acct = {
@@ -226,6 +237,11 @@ def backend_abort(
     reason: str = "",
 ) -> dict[str, Any]:
     """Abort a wedged/running turn directly via ``NkpXw`` (``[1] -> [2]``)."""
+    from ..enterprise import cancel_task, current_surface
+    from ..surfaces import SURFACE_ENTERPRISE, item_surface
+
+    if item_surface(target, current_surface()) == SURFACE_ENTERPRISE:
+        return cancel_task(target, actor=actor, action=action, reason=reason)
     if not resp_id:
         scan = backend_scan([target], spacing_ms=50)
         if not scan or not scan[0].get("respId"):
@@ -272,8 +288,13 @@ def backend_abort(
     return res
 
 
-def backend_delete_conversation(acct: int, conv_id: str) -> dict[str, Any]:
+def backend_delete_conversation(acct: int, conv_id: str, *, surface: str = "", agent_id: str = "") -> dict[str, Any]:
     """Delete a conversation remotely via ``useDeleteConversationMutation``."""
+    from ..enterprise import current_surface, delete_task
+    from ..surfaces import SURFACE_ENTERPRISE, item_surface
+
+    if item_surface({"surface": surface, "convId": conv_id}, current_surface()) == SURFACE_ENTERPRISE:
+        return delete_task(int(acct), str(conv_id), agent_id)
     cid = str(conv_id).replace("c_", "", 1)
     js = f"""(async () => {{
 {GQL_HELPER_JS}
@@ -312,6 +333,7 @@ def backend_release_workers(
 
         abort_res = None
         del_res = None
+        pre: list[dict[str, Any]] = []
         if cid and delete_remote:
             try:
                 pre = backend_scan([tgt], spacing_ms=50)
@@ -320,7 +342,12 @@ def backend_release_workers(
                     time.sleep(0.4)
             except Exception:
                 pass
-            del_res = backend_delete_conversation(acct, cid)
+            del_res = backend_delete_conversation(
+                acct,
+                cid,
+                surface=str(tgt.get("surface") or (pre[0].get("surface") if pre else "") or ""),
+                agent_id=str(tgt.get("agentId") or (pre[0].get("agentId") if pre else "") or ""),
+            )
 
         comp_info: dict[str, Any] = {}
         new_free_name: str | None = name
@@ -387,6 +414,11 @@ def backend_release_workers(
 
 def backend_list_convs(acct: int, limit: int = 20) -> dict[str, Any]:
     """Enumerate recent conversations (including Agent/Task sessions) via GraphQL, falling back to ``MaZiqc``."""
+    from ..enterprise import current_surface, enterprise_list_convs
+    from ..surfaces import SURFACE_ENTERPRISE
+
+    if current_surface() == SURFACE_ENTERPRISE:
+        return enterprise_list_convs(int(acct), int(limit))
     js = f"""(async () => {{
 {ACCOUNT_CTX_HELPER_JS}
 {GQL_HELPER_JS}
@@ -438,7 +470,13 @@ def backend_quota(accts: list[int] | None = None, *, auto_stop_alias: bool | Non
 
     When ``accts`` is omitted/empty, probes ``0..15`` automatically and stops on the first
     account whose quota fingerprint aliases ``/u/0/`` (Google's out-of-range multi-login fallback).
+    Enterprise tabs report server-enforced task reasons instead of GXU pools.
     """
+    from ..enterprise import current_surface, enterprise_quota
+    from ..surfaces import SURFACE_ENTERPRISE
+
+    if current_surface() == SURFACE_ENTERPRISE:
+        return enterprise_quota(accts)
     auto_mode = auto_stop_alias if auto_stop_alias is not None else (not accts)
     probe_accts = list(accts) if accts else list(range(16))
     js = f"""(async () => {{
@@ -676,7 +714,13 @@ def backend_upload_attachment(
     Gemini Web accepts ``.zip`` (``FILE_TYPE_ZIP``) natively while rejecting unknown binary
     extensions (``FILE_TYPE_UNKNOWN``), so binary payloads like ``zedc.xz`` should be wrapped
     in a store-mode ``.zip`` archive (``zip -0 zedc.xz.zip zedc.xz``).
+    Enterprise has no Scotty upload endpoint.
     """
+    from ..enterprise import current_surface
+    from ..surfaces import SURFACE_ENTERPRISE
+
+    if current_surface() == SURFACE_ENTERPRISE:
+        raise RuntimeError("ENTERPRISE_UPLOAD_UNSUPPORTED")
     p = pathlib.Path(file_path).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Attachment file not found: {p}")

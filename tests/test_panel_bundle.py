@@ -87,7 +87,8 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
             captured.append(js)
             return [{"name": "u0", "acct": 0, "convId": "abc123", "status": 200, "stepCount": 1, "steps": [{"idx": 1, "title": "hi"}]}]
 
-        with mock.patch.object(rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+             mock.patch.object(rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
              mock.patch.object(rpc, "ab_eval", side_effect=fake_ab_eval):
             rows = rpc.backend_scan([{"name": "u0", "acct": 0, "convId": "abc123"}], spacing_ms=100)
         self.assertEqual(len(rows), 1)

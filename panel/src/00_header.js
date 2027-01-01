@@ -136,9 +136,16 @@
     return null;
   }
 
-  function slotKeyFor(acct, convId, name) {
+  function isEnterpriseSurface() {
+    const host = (typeof location !== 'undefined' && location.hostname) || '';
+    return host === 'enterprise.gemini.google.com' || host === 'enterprise.gemini.cloud.google';
+  }
+
+  function slotKeyFor(acct, convId, name, surface) {
     const cid = convId ? String(convId).replace(/^c_/, '') : '';
-    return cid ? `${Number(acct)}:${cid}` : `${Number(acct)}:free:${String(name || 'slot')}`;
+    if (!cid) return `${Number(acct)}:free:${String(name || 'slot')}`;
+    if (surface === 'enterprise') return `ent:${Number(acct)}:${cid}`;
+    return `${Number(acct)}:${cid}`;
   }
 
   function projectBadgeStyle(proj) {

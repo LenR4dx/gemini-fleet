@@ -261,7 +261,8 @@
         const convId = it.convId ? String(it.convId).replace(/^c_/, '') : null;
         const wName = String(it.name || (convId ? `u${acct}_${convId.slice(0, 6)}` : ''));
         if (!convId && !wName) continue;
-        const key = slotKeyFor(acct, convId, wName);
+        const seededSurface = it.surface || (isEnterpriseSurface() && convId && /^\d+$/.test(String(convId)) ? 'enterprise' : 'consumer');
+        const key = it.storageKey || slotKeyFor(acct, convId, wName, seededSurface);
         incomingKeys.add(key);
         const rawKind = convId ? String(it.kind || 'UNKNOWN') : 'FREE';
         const mappedKind =
@@ -309,6 +310,9 @@
             ackedRespId: it.ackedRespId || null,
             draining: false,
             history: [],
+            surface: seededSurface,
+            storageKey: it.storageKey || key,
+            agentId: it.agentId ? String(it.agentId) : '',
           };
           const firstTurn = convId ? makeTurnHistoryEntry(initSess) : null;
           initSess.history = mergeWorkerHistory(Array.isArray(it.history) ? it.history : [], firstTurn ? [firstTurn] : []);

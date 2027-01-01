@@ -164,6 +164,7 @@ html, body {
 .zf-plan-ultra { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; }
 .zf-plan-pro { background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; }
 .zf-plan-other { background: #1f2937; color: #9ca3af; border: 1px solid #374151; }
+.zf-plan-enterprise { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }
 
 .zf-quota-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .zf-qcol { display: flex; flex-direction: column; gap: 2px; }

@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from ..browser import check_hub_and_sorry_gate
+from ..surfaces import SURFACE_ENTERPRISE, item_surface, state_key
 from ..config import (
     DEFAULT_COLAB_IDLE_REAP_SECS,
     REPO_ROOT,
@@ -166,8 +167,11 @@ def classify_and_update_state(
         for r in scan:
             if not r.get("convId"):
                 continue
-            key = f"{r['acct']}:{r['convId']}"
+            surface = item_surface(r)
+            key = state_key(int(r["acct"]), str(r["convId"]), surface)
             prev = convs.get(key, {})
+            if not prev and surface == SURFACE_ENTERPRISE:
+                prev = convs.get(f"{r['acct']}:{r['convId']}", {})
             ack_info = acked.get(key, {})
             reg_entry = reg_by_cid.get((int(r["acct"]), str(r["convId"])))
             detected_proj = extract_project_from_text(r.get("promptHead"))
@@ -278,6 +282,17 @@ def classify_and_update_state(
                 and kind in ("DONE_RESUME", "DONE_WAIT", "ZOMBIE")
             ):
                 kind = "GAVE_UP"
+            if surface == SURFACE_ENTERPRISE and not r.get("err"):
+                est = str(r.get("state") or "").upper()
+                if est in ("IDLE", "COMPLETED", "CANCELLED", "SUSPENDED"):
+                    kind = "DONE_ACKED"
+                    err_streak = 0
+                elif est == "FAILED":
+                    kind = "ERROR"
+                    err_streak = 0
+                elif est == "REQUIRES_ACTION":
+                    kind = "DONE_APPROVAL"
+                    err_streak = 0
             # Preserve prior history across respId changes by archiving the previous turn before updating!
             base_history = archive_turn_into_history(prev)
             cur_record: dict[str, Any] = {
@@ -302,6 +317,15 @@ def classify_and_update_state(
                 "errStreak": err_streak,
                 "kind": kind,
             }
+            if surface == SURFACE_ENTERPRISE:
+                cur_record["surface"] = SURFACE_ENTERPRISE
+                agent_id = str(r.get("agentId") or prev.get("agentId") or "")
+                if agent_id:
+                    cur_record["agentId"] = agent_id
+                if r.get("state"):
+                    cur_record["state"] = r.get("state")
+            elif prev.get("surface"):
+                cur_record["surface"] = prev.get("surface")
             if isinstance(origin_spec, dict):
                 cur_record["originSpec"] = origin_spec
             if isinstance(retry_state, dict):

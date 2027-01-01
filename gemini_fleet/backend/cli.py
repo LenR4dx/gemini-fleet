@@ -51,7 +51,7 @@ from .watcher import backend_cleanup_sessions, classify_and_update_state, cmd_wa
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Direct-to-server multi-project Gemini Web controller (via single u0 hub).")
+    p = argparse.ArgumentParser(description="Direct-to-server multi-project Gemini Web controller (consumer hub or Gemini Enterprise).")
     p.add_argument(
         "--project",
         default=os.environ.get("GEMINI_PROJECT"),
@@ -178,6 +178,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nw.add_argument("--effort", default=DEFAULT_EFFORT)
     sp_nw.add_argument("--no-register", action="store_true")
     sp_nw.add_argument("--force", action="store_true", help="Override the 15-worker per-account guard.")
+    sp_nw.add_argument("--approval", default=None, choices=["ASK", "AUTO", "ALWAYS_APPROVE"], help="Enterprise approval mode. Consumer ignores this. Default AUTO.")
+
+    sub.add_parser("surface", help="Detect whether the attached tab is Consumer or Enterprise. Output is redacted.")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agent cooperative via --project <projName>).")
     sp_w.add_argument("--project", default=argparse.SUPPRESS)
@@ -398,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         txt = pathlib.Path(args.prompt_file).read_text() if args.prompt_file else str(args.text or "")
         if not txt.strip():
             raise SystemExit("Provide prompt text or --file")
-        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register, force=args.force, project=eff_project, attachments=args.attachments), indent=2))
+        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register, force=args.force, project=eff_project, attachments=args.attachments, approval=args.approval), indent=2))
         return 0
     if args.cmd == "watch":
         args.project = eff_project
@@ -422,6 +425,11 @@ def main(argv: list[str] | None = None) -> int:
                 "pacer": peek_webui_launch_pacer(),
                 "pending": list_queued_webui_launches(project=eff_project),
             }, indent=2))
+        return 0
+    if args.cmd == "surface":
+        from ..enterprise import public_detect
+
+        print(json.dumps(public_detect(), indent=2))
         return 0
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))

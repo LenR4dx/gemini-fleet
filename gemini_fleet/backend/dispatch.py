@@ -705,6 +705,7 @@ def backend_new_worker(
     force: bool = False,
     project: str | None = None,
     attachments: list[str] | None = None,
+    approval: str | None = None,
 ) -> dict[str, Any]:
     """Create a brand-new Task worker via direct GraphQL ``executeSubscription`` (zero tabs/popups)."""
     proj = sanitize_project_name(project) or extract_project_from_text(prompt)
@@ -726,6 +727,23 @@ def backend_new_worker(
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+    from ..enterprise import current_surface, enterprise_new_worker
+    from ..surfaces import SURFACE_ENTERPRISE
+
+    if current_surface() == SURFACE_ENTERPRISE:
+        if attachments:
+            raise RuntimeError("ENTERPRISE_UPLOAD_UNSUPPORTED")
+        return enterprise_new_worker(
+            int(acct),
+            prompt,
+            name=name,
+            model=model,
+            effort=effort,
+            register=register,
+            project=proj,
+            approval=approval,
+            force=force,
+        )
     # Reserve this account's 3-minute launch window BEFORE claiming/leasing a FREE slot so
     # concurrent launchers never race on the same FREE slot during the pacer wait (other accounts
     # launch in parallel with zero delay).
@@ -973,9 +991,26 @@ def backend_prompt_batch(
     rate_limited_accts: set[int] = set()
     results: list[dict[str, Any]] = []
 
+    from ..enterprise import current_surface, enterprise_followup, enterprise_new_worker
+    from ..surfaces import SURFACE_ENTERPRISE, item_surface
+
+    ambient = current_surface()
     for i, (tgt, text, j_model, j_effort, j_attachments, caller_lease_token) in enumerate(ordered):
         acct = int(tgt["acct"])
         name = str(tgt["name"])
+        if item_surface(tgt, ambient) == SURFACE_ENTERPRISE:
+            if j_attachments:
+                results.append({"name": name, "acct": acct, "convId": tgt.get("convId"), "ok": False, "error": "ENTERPRISE_UPLOAD_UNSUPPORTED"})
+                continue
+            use_model = j_model or model or DEFAULT_MODEL
+            use_effort = j_effort or effort or DEFAULT_EFFORT
+            if tgt.get("convId"):
+                results.append(enterprise_followup(tgt, text, model=use_model, effort=use_effort, project=proj))
+            else:
+                results.append(enterprise_new_worker(
+                    acct, text, name=name, model=use_model, effort=use_effort, register=True, project=proj, force=force,
+                ))
+            continue
         if acct in rate_limited_accts:
             if caller_lease_token:
                 _unclaim_slot_if_empty(acct, name, lease_token=caller_lease_token)
@@ -1398,9 +1433,16 @@ def backend_approve_batch(
     use_model = model or DEFAULT_MODEL
     use_effort = effort or DEFAULT_EFFORT
 
+    from ..enterprise import current_surface, resume_task
+    from ..surfaces import SURFACE_ENTERPRISE, item_surface
+
+    ambient = current_surface()
     for i, tgt in enumerate(ordered):
         acct = int(tgt["acct"])
         cid = tgt["convId"]
+        if item_surface(tgt, ambient) == SURFACE_ENTERPRISE:
+            results.append(resume_task(tgt, actor=actor))
+            continue
         prev_ts = last_acct_ts.get(acct, 0.0)
         wait_acct = 2.0 - (time.time() - prev_ts)
         if prev_ts > 0 and wait_acct > 0:

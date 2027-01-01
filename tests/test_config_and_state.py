@@ -256,7 +256,8 @@ class ConfigAndStateTests(unittest.TestCase):
                 return {"ok": True, "status": 200, "uploadStatus": "final" if is_final else "active", "blobId": "blob_xyz123" if is_final else None}
 
             gf_rpc._ATTACHMENT_BLOB_CACHE.clear()
-            with mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+            with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+                 mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
                  mock.patch.object(gf_rpc, "ab_eval", side_effect=fake_eval):
                 att1 = gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536)
                 self.assertEqual(att1, {
@@ -386,7 +387,8 @@ class ConfigAndStateTests(unittest.TestCase):
         self.assertTrue(gf_disp._is_sorry_or_bot_gate({"err": "HTTP_503"}))
 
         # backend_scan raises HUB_GATE_BLOCKED on HTTP 503
-        with mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+             mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
              mock.patch.object(gf_rpc, "ab_eval", return_value=[{"name": "u0", "acct": 0, "status": 503, "err": "HTTP_503"}]):
             with self.assertRaises(RuntimeError) as ctx:
                 gf_rpc.backend_scan([{"name": "u0", "acct": 0, "convId": "abc"}])

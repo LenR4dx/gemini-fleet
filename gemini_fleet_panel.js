@@ -138,9 +138,16 @@
     return null;
   }
 
-  function slotKeyFor(acct, convId, name) {
+  function isEnterpriseSurface() {
+    const host = (typeof location !== 'undefined' && location.hostname) || '';
+    return host === 'enterprise.gemini.google.com' || host === 'enterprise.gemini.cloud.google';
+  }
+
+  function slotKeyFor(acct, convId, name, surface) {
     const cid = convId ? String(convId).replace(/^c_/, '') : '';
-    return cid ? `${Number(acct)}:${cid}` : `${Number(acct)}:free:${String(name || 'slot')}`;
+    if (!cid) return `${Number(acct)}:free:${String(name || 'slot')}`;
+    if (surface === 'enterprise') return `ent:${Number(acct)}:${cid}`;
+    return `${Number(acct)}:${cid}`;
   }
 
   function projectBadgeStyle(proj) {
@@ -859,6 +866,557 @@
     renderAll();
   }
 
+// In-page Gemini Enterprise widget client. Cookies, the WIZ server token, and the
+// frontend API key are read only to sign requests and are never returned.
+const ZF_ENTERPRISE = (() => {
+  const FALLBACK_MODELS = [
+    { name: 'Auto', model: '', virtual: true },
+    { name: 'Gemini Helium', model: 'gemini-helium', virtual: false },
+    { name: 'Gemini Neon', model: 'gemini-4-neon', virtual: false },
+    { name: 'Gemini Hydrogen', model: 'gemini-4-hydrogen-fast', virtual: false },
+    { name: 'Gemini Carbon', model: 'gemini-4-carbon', virtual: false },
+  ];
+
+  function scrub(msg) {
+    return String(msg || '')
+      .replace(/AIza[0-9A-Za-z_\-]{10,}/g, '[redacted]')
+      .replace(/SAPISID(?:1P|3P)?HASH\s+\S+/g, 'SAPISIDHASH [redacted]')
+      .slice(0, 240);
+  }
+
+  function cookieValue(name) {
+    const raw = String((typeof document !== 'undefined' && document.cookie) || '');
+    const prefix = name + '=';
+    const parts = raw.split(';');
+    for (let i = 0; i < parts.length; i++) {
+      const t = parts[i].trim();
+      if (t.indexOf(prefix) === 0) return t.slice(prefix.length);
+    }
+    return '';
+  }
+
+  function authuserFromPath(path) {
+    const m = String(path || '').match(/\/u\/(\d+)(?:\/|$)/);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
+  function configIdFromPath(path) {
+    const m = String(path || '').match(
+      /\/cid\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+    );
+    return m ? m[1] : '';
+  }
+
+  function wiz() {
+    return (typeof window !== 'undefined' && window.WIZ_global_data) || {};
+  }
+
+  function readHosts() {
+    const w = wiz();
+    const keys = ['GuDyCc', 'h0jTjf'];
+    for (let i = 0; i < keys.length; i++) {
+      const raw = w[keys[i]];
+      if (typeof raw !== 'string' || !raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.fpaHost === 'string' && parsed.fpaHost.indexOf('https://') === 0) {
+          return parsed;
+        }
+      } catch (_) {}
+    }
+    return {
+      fpaHost: 'https://discoveryengine.clients6.google.com',
+      aiplatformHost: 'https://aiplatform.clients6.google.com',
+    };
+  }
+
+  async function sha1Hex(text) {
+    const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(String(text)));
+    const bytes = new Uint8Array(buf);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return hex;
+  }
+
+  async function hashPart(label, cookie, origin, ts) {
+    if (!cookie) return '';
+    const hex = await sha1Hex(ts + ' ' + cookie + ' ' + origin);
+    return label + ' ' + ts + '_' + hex;
+  }
+
+  async function authorizationHeader(origin, ts) {
+    const sap = cookieValue('SAPISID') || cookieValue('__Secure-3PAPISID');
+    const p1 = cookieValue('__Secure-1PAPISID');
+    const p3 = cookieValue('__Secure-3PAPISID');
+    const parts = [];
+    if (sap) parts.push(await hashPart('SAPISIDHASH', sap, origin, ts));
+    if (p1) parts.push(await hashPart('SAPISID1PHASH', p1, origin, ts));
+    if (p3) parts.push(await hashPart('SAPISID3PHASH', p3, origin, ts));
+    return parts.join(' ');
+  }
+
+  async function discoverApiKey() {
+    const fromWiz = wiz().mUhl2b;
+    if (typeof fromWiz === 'string' && fromWiz.indexOf('AIza') === 0) return fromWiz;
+    const urls = [];
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (let i = 0; i < entries.length; i++) {
+        const name = String(entries[i].name || '');
+        if (name.indexOf('/m=_b') >= 0) urls.push(name);
+      }
+    } catch (_) {}
+    try {
+      const scripts = document.querySelectorAll('script[src]');
+      for (let i = 0; i < scripts.length; i++) {
+        const src = String(scripts[i].src || '');
+        if (src.indexOf('/m=_b') >= 0) urls.push(src);
+      }
+    } catch (_) {}
+    const seen = {};
+    for (let i = 0; i < urls.length && i < 8; i++) {
+      const u = urls[i];
+      if (seen[u]) continue;
+      seen[u] = true;
+      try {
+        const resp = await fetch(u, { credentials: 'omit' });
+        if (!resp.ok) continue;
+        const body = await resp.text();
+        const at = body.indexOf('!=="AIza');
+        if (at < 0) continue;
+        const m = body.slice(at, at + 90).match(/AIza[0-9A-Za-z_\-]{20,}/);
+        if (m) return m[0];
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  function pageOrigin() {
+    return (typeof location !== 'undefined' && location.origin) || '';
+  }
+
+  function pagePath() {
+    return (typeof location !== 'undefined' && location.pathname) || '';
+  }
+
+  async function widgetRpc(rpcName, payload) {
+    const cid = configIdFromPath(pagePath());
+    if (!cid) return { ok: false, error: 'missing_config' };
+    const hosts = readHosts();
+    const key = await discoverApiKey();
+    if (!key) return { ok: false, error: 'api_key_unavailable' };
+    const origin = pageOrigin();
+    const ts = Math.floor(Date.now() / 1000);
+    const auth = await authorizationHeader(origin, ts);
+    if (!auth) return { ok: false, error: 'credentials_missing' };
+    const token = typeof wiz().iklPnb === 'string' ? wiz().iklPnb : '';
+    const authuser = authuserFromPath(pagePath());
+    const root = String(hosts.fpaHost || '').replace(/\/+$/, '');
+    const url = root + '/v1alpha/locations/global/' + rpcName + '?key=' + encodeURIComponent(key);
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Client': 'gemini-enterprise-next/1.0.0',
+      'X-Goog-Authuser': String(authuser),
+      Authorization: auth,
+    };
+    if (token) headers['X-Server-Token'] = token;
+    const body = JSON.stringify(Object.assign({ additionalParams: { token: '-' }, configId: cid }, payload || {}));
+    let resp;
+    try {
+      resp = await fetch(url, { method: 'POST', credentials: 'include', headers, body });
+    } catch (err) {
+      return { ok: false, error: scrub(err && err.message ? err.message : err) };
+    }
+    const text = await resp.text();
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch (_) { parsed = {}; }
+    if (!resp.ok) {
+      const statusName = parsed.error && parsed.error.status;
+      const message = parsed.error && parsed.error.message;
+      const reason = statusName && message ? statusName + ': ' + message : (statusName || message || ('http_' + resp.status));
+      return { ok: false, status: resp.status, error: scrub(reason) };
+    }
+    return { ok: true, status: resp.status, body: parsed };
+  }
+
+  function resolveModel(label) {
+    const raw = String(label || '').trim();
+    const key = raw.toLowerCase();
+    const aliases = {
+      '4 neon': 'gemini-4-neon',
+      neon: 'gemini-4-neon',
+      'gemini neon': 'gemini-4-neon',
+      '4 hydrogen': 'gemini-4-hydrogen-fast',
+      hydrogen: 'gemini-4-hydrogen-fast',
+      fast: 'gemini-4-hydrogen-fast',
+      '4 carbon': 'gemini-4-carbon',
+      carbon: 'gemini-4-carbon',
+      ultra: 'gemini-4-carbon',
+      helium: 'gemini-helium',
+      'gemini helium': 'gemini-helium',
+      auto: '',
+      lite: '',
+    };
+    if (Object.prototype.hasOwnProperty.call(aliases, key)) {
+      const id = aliases[key];
+      return id ? { mode: 'USER_SELECTED', id } : { mode: 'AUTO', id: '' };
+    }
+    if (!raw || key === 'auto') return { mode: 'AUTO', id: '' };
+    if (raw.indexOf('publishers/') === 0) return { mode: 'USER_SELECTED', id: raw.split('/').pop() };
+    return { mode: 'USER_SELECTED', id: raw };
+  }
+
+  function resolveApproval(mode) {
+    const m = String(mode || 'AUTO').trim().toUpperCase().replace(/^APPROVAL_MODE_/, '');
+    if (m === 'ASK' || m === 'AUTO' || m === 'ALWAYS_APPROVE') return m;
+    return 'AUTO';
+  }
+
+  function buildTaskPayload(opts) {
+    const o = opts || {};
+    const prompt = String(o.prompt || '');
+    const title = String(o.title || prompt.slice(0, 80) || 'Fleet task');
+    const model = resolveModel(o.model);
+    const modelConfig = { modelSelectionMode: model.mode };
+    if (model.id) modelConfig.model = 'publishers/google/models/' + model.id;
+    // The widget AgentTask schema rejects effortLevel. Fleet keeps effort in local state only.
+    const task = {
+      title,
+      labels: { 'goog-task-origin': 'gemini-fleet' },
+      spec: {
+        inputs: [{ content: { role: 'user', content: [{ text: prompt }] } }],
+        modelConfig,
+        hitlConfig: { approvalMode: resolveApproval(o.approvalMode) },
+      },
+    };
+    if (o.parentTaskId) task.parentTaskId = String(o.parentTaskId);
+    return task;
+  }
+
+  function sanitizeTask(task) {
+    if (!task || typeof task !== 'object') return null;
+    const spec = task.spec || {};
+    const mc = spec.modelConfig || {};
+    const hc = spec.hitlConfig || {};
+    const detail = task.stateDetail || task.state_detail || {};
+    return {
+      id: String(task.id || ''),
+      agentId: String(task.agentId || ''),
+      title: String(task.title || '').slice(0, 180),
+      state: String(task.state || ''),
+      reason: String(detail.reason || detail.stateReason || ''),
+      updateTime: task.updateTime || task.updateStateTime || '',
+      createTime: task.createTime || '',
+      modelSelectionMode: String(mc.modelSelectionMode || ''),
+      model: String(mc.model || ''),
+      effortLevel: String(mc.effortLevel || ''),
+      approvalMode: String(hc.approvalMode || ''),
+    };
+  }
+
+  function mapTask(task) {
+    const t = sanitizeTask(task) || {};
+    const state = String(t.state || 'STATE_UNSPECIFIED').toUpperCase();
+    const working = state === 'WORKING' || state === 'QUEUED' || state === 'SUSPENDING' || state === 'STATE_UNSPECIFIED';
+    const approval = state === 'REQUIRES_ACTION';
+    let panelKind = 'IDLE';
+    if (working) panelKind = 'WORKING';
+    else if (approval) panelKind = 'APPROVAL';
+    else if (state === 'FAILED') panelKind = 'ERROR';
+    const reason = t.reason || '';
+    return {
+      panelKind,
+      candState: working ? [1] : [2],
+      hasApprovalCard: approval,
+      isFailedTurn: false,
+      lastStep: reason ? (state + ' · ' + reason) : state,
+      respTail: reason ? ('state=' + state + ' reason=' + reason) : ('state=' + state),
+      respId: String(t.updateTime || t.id || state),
+      stepCount: working ? 1 : 0,
+      promptHead: t.title || '',
+      state,
+      reason,
+      agentId: t.agentId || '',
+      taskId: t.id || '',
+    };
+  }
+
+  function collectModelNodes(node, out, depth) {
+    if (!node || depth > 7) return;
+    if (Array.isArray(node)) {
+      let tagged = false;
+      for (let i = 0; i < node.length; i++) {
+        const item = node[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const id = String(item.model || item.modelId || '');
+        const name = String(item.displayName || item.name || item.label || '');
+        if (!name && !id) continue;
+        tagged = true;
+        out.push({ name: name || id || 'Model', model: id, virtual: !id || !!(item.isVirtual || item.virtual) });
+      }
+      if (tagged) return;
+      for (let i = 0; i < node.length; i++) collectModelNodes(node[i], out, depth + 1);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (node.resolvedModels) collectModelNodes(node.resolvedModels, out, depth + 1);
+    if (node.modelConfigInfo) collectModelNodes(node.modelConfigInfo, out, depth + 1);
+    if (node.uiSettings) collectModelNodes(node.uiSettings, out, depth + 1);
+    if (node.anonymousWidgetConfig) collectModelNodes(node.anonymousWidgetConfig, out, depth + 1);
+  }
+
+  function listModelsSync() {
+    let cfg = wiz().RNdr4d;
+    if (typeof cfg === 'string') {
+      try { cfg = JSON.parse(cfg); } catch (_) { cfg = null; }
+    }
+    const found = [];
+    collectModelNodes(cfg, found, 0);
+    const seen = {};
+    const models = [];
+    for (let i = 0; i < found.length; i++) {
+      const key = found[i].model + '|' + found[i].name;
+      if (seen[key]) continue;
+      seen[key] = true;
+      models.push(found[i]);
+    }
+    return { ok: true, models: models.length ? models : FALLBACK_MODELS.slice(), fallback: models.length === 0 };
+  }
+
+  async function discoverAgentId() {
+    try {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = String(sessionStorage.key(i) || '');
+        const m = key.match(/:([a-z0-9]{6,}-[0-9]{4,})$/i);
+        if (m) return m[1];
+      }
+    } catch (_) {}
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (let i = 0; i < entries.length; i++) {
+        const m = String(entries[i].name || '').match(/\/agents\/([a-z0-9]{6,}-[0-9]{4,})(?:\/|$|\?)/i);
+        if (m) return m[1];
+      }
+    } catch (_) {}
+    const listed = await widgetRpc('widgetListTasks', { pageSize: 1 });
+    const tasks = listed.ok && listed.body && Array.isArray(listed.body.tasks) ? listed.body.tasks : [];
+    if (tasks[0] && tasks[0].agentId) return String(tasks[0].agentId);
+    return '';
+  }
+
+  async function listTasks(opts) {
+    const o = opts || {};
+    const pageSize = Math.max(1, Math.min(50, Number(o.pageSize) || 20));
+    const tasks = [];
+    let pageToken = o.pageToken || '';
+    let agentId = '';
+    for (let page = 0; page < 4; page++) {
+      const payload = { pageSize };
+      if (pageToken) payload.pageToken = pageToken;
+      if (o.agentId) payload.agentId = o.agentId;
+      const res = await widgetRpc('widgetListTasks', payload);
+      if (!res.ok) return { ok: false, error: res.error || 'list_failed', status: res.status || 0, tasks };
+      const body = res.body || {};
+      const batch = Array.isArray(body.tasks) ? body.tasks : [];
+      for (let i = 0; i < batch.length; i++) {
+        const clean = sanitizeTask(batch[i]);
+        if (!clean) continue;
+        if (!agentId && clean.agentId) agentId = clean.agentId;
+        tasks.push(clean);
+        if (tasks.length >= pageSize && o.singlePage) break;
+      }
+      pageToken = body.nextPageToken || '';
+      if (!pageToken || o.singlePage || tasks.length >= (Number(o.limit) || pageSize)) break;
+    }
+    return { ok: true, tasks, agentId, count: tasks.length };
+  }
+
+  async function getTask(opts) {
+    const o = opts || {};
+    const taskId = String(o.taskId || '');
+    if (!taskId) return { ok: false, error: 'missing_task' };
+    let agentId = String(o.agentId || '');
+    if (!agentId) agentId = await discoverAgentId();
+    if (!agentId) return { ok: false, error: 'agent_unavailable' };
+    const res = await widgetRpc('widgetGetTask', { taskId, agentId });
+    if (!res.ok) return { ok: false, error: res.error || 'get_failed', status: res.status || 0 };
+    const task = sanitizeTask((res.body && (res.body.task || res.body)) || {});
+    return { ok: true, task, mapped: mapTask(task) };
+  }
+
+  async function mutate(rpcName, opts) {
+    const o = opts || {};
+    const taskId = String(o.taskId || '');
+    if (!taskId) return { ok: false, error: 'missing_task' };
+    let agentId = String(o.agentId || '');
+    if (!agentId) agentId = await discoverAgentId();
+    if (!agentId) return { ok: false, error: 'agent_unavailable' };
+    const res = await widgetRpc(rpcName, { taskId, agentId });
+    if (!res.ok) return { ok: false, error: res.error || rpcName + '_failed', status: res.status || 0, taskId, agentId };
+    return { ok: true, taskId, agentId, status: res.status };
+  }
+
+  async function createTask(opts) {
+    const o = opts || {};
+    let agentId = String(o.agentId || '');
+    if (!agentId) agentId = await discoverAgentId();
+    if (!agentId) return { ok: false, error: 'agent_unavailable' };
+    let task = buildTaskPayload(o);
+    let res = await widgetRpc('widgetCreateTask', { agentId, task });
+    if (!res.ok && /model/i.test(String(res.error || '')) && task.spec.modelConfig.model && task.spec.modelConfig.model.indexOf('publishers/') === 0) {
+      task.spec.modelConfig.model = task.spec.modelConfig.model.split('/').pop();
+      res = await widgetRpc('widgetCreateTask', { agentId, task });
+    }
+    if (!res.ok && /parent/i.test(String(res.error || '')) && task.parentTaskId) {
+      delete task.parentTaskId;
+      res = await widgetRpc('widgetCreateTask', { agentId, task });
+    }
+    let created = null;
+    if (res.ok && res.body) {
+      if (res.body.task && res.body.task.id) created = res.body.task;
+      else if (res.body.id) created = res.body;
+    }
+    if (!res.ok || !created || !created.id) {
+      return { ok: false, error: (res && res.error) || 'create_failed', status: res && res.status };
+    }
+    return {
+      ok: true,
+      taskId: String(created.id),
+      agentId: String(created.agentId || agentId),
+      state: String(created.state || 'QUEUED'),
+      title: String(created.title || task.title || '').slice(0, 180),
+    };
+  }
+
+  async function lookupProjects() {
+    const cid = configIdFromPath(pagePath());
+    const hosts = readHosts();
+    const key = await discoverApiKey();
+    if (!cid || !key) return { ok: false, count: 0, projects: [] };
+    const origin = pageOrigin();
+    const ts = Math.floor(Date.now() / 1000);
+    const auth = await authorizationHeader(origin, ts);
+    const token = typeof wiz().iklPnb === 'string' ? wiz().iklPnb : '';
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Client': 'gemini-enterprise-next/1.0.0',
+      'X-Goog-Authuser': String(authuserFromPath(pagePath())),
+    };
+    if (auth) headers.Authorization = auth;
+    if (token) headers['X-Server-Token'] = token;
+    const root = String(hosts.fpaHost || '').replace(/\/+$/, '');
+    let projectNumber = '';
+    let location = 'global';
+    try {
+      const resp = await fetch(root + '/v1alpha/locations/global:lookupAppConfig?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ configId: cid }),
+      });
+      if (resp.ok) {
+        const body = await resp.json();
+        const details = body.engineResourceDetails || body.engine_resource_details || {};
+        projectNumber = String(details.projectNumber || details.project_number || '');
+        location = String(details.location || 'global') || 'global';
+      }
+    } catch (_) {
+      return { ok: false, count: 0, projects: [] };
+    }
+    if (!projectNumber) return { ok: true, count: 0, projects: [] };
+    const ai = String(hosts.aiplatformHost || 'https://aiplatform.clients6.google.com').replace(/\/+$/, '');
+    try {
+      const resp = await fetch(
+        ai + '/v1beta1/projects/' + encodeURIComponent(projectNumber) + '/locations/' + encodeURIComponent(location) + '/collaborativeProjects?key=' + encodeURIComponent(key),
+        { method: 'GET', credentials: 'include', headers }
+      );
+      if (!resp.ok) return { ok: false, count: 0, projects: [], error: 'http_' + resp.status };
+      const body = await resp.json();
+      const raw = body.collaborativeProjects || body.projects || [];
+      const projects = [];
+      if (Array.isArray(raw)) {
+        for (let i = 0; i < raw.length; i++) {
+          const p = raw[i] || {};
+          projects.push({
+            id: String(p.id || p.name || ''),
+            title: String(p.displayName || p.title || p.name || '').slice(0, 120),
+          });
+        }
+      }
+      return { ok: true, count: projects.length, projects };
+    } catch (err) {
+      return { ok: false, count: 0, projects: [], error: scrub(err && err.message ? err.message : err) };
+    }
+  }
+
+  function detect() {
+    const host = (typeof location !== 'undefined' && location.hostname) || '';
+    const enterprise = host === 'enterprise.gemini.google.com' || host === 'enterprise.gemini.cloud.google';
+    const models = listModelsSync();
+    return {
+      ok: enterprise,
+      surface: enterprise ? 'enterprise' : 'consumer',
+      authuser: authuserFromPath(pagePath()),
+      configPresent: !!configIdFromPath(pagePath()),
+      location: 'global',
+      origin: pageOrigin(),
+      modelNames: models.models.map((m) => m.name),
+      email: (typeof wiz().oPEP7c === 'string' && wiz().oPEP7c.indexOf('@') > 0) ? wiz().oPEP7c : '',
+    };
+  }
+
+  async function quotaReport() {
+    const info = detect();
+    const listed = await listTasks({ pageSize: 50, limit: 50 });
+    const counts = {};
+    const reasons = [];
+    const tasks = listed.tasks || [];
+    for (let i = 0; i < tasks.length; i++) {
+      const state = tasks[i].state || 'STATE_UNSPECIFIED';
+      counts[state] = (counts[state] || 0) + 1;
+      if (tasks[i].reason && reasons.indexOf(tasks[i].reason) < 0) reasons.push(tasks[i].reason);
+    }
+    const projects = await lookupProjects();
+    return {
+      ok: !!(info.ok && listed.ok),
+      surface: 'enterprise',
+      authuser: info.authuser,
+      planLabel: 'Enterprise',
+      hasPools: false,
+      isDasher: false,
+      quotaMode: 'server-enforced',
+      reasons,
+      taskCounts: counts,
+      taskCount: tasks.length,
+      models: info.modelNames,
+      projectCount: projects.count || 0,
+      email: info.email || '',
+      error: listed.ok ? null : (listed.error || 'list_failed'),
+    };
+  }
+
+  const api = {
+    detect,
+    quotaReport,
+    listModels: async () => listModelsSync(),
+    listTasks,
+    getTask,
+    createTask,
+    cancelTask: (opts) => mutate('widgetCancelTask', opts),
+    resumeTask: (opts) => mutate('widgetResumeTask', opts),
+    deleteTask: (opts) => mutate('widgetDeleteTask', opts),
+    suspendTask: (opts) => mutate('widgetSuspendTask', opts),
+    listProjects: lookupProjects,
+    mapTask,
+    buildTaskPayload,
+    sanitizeTask,
+  };
+  if (typeof globalThis !== 'undefined' && globalThis.__ZF_DEBUG_AUTH) {
+    api.debugAuthorization = async (ts) => authorizationHeader(pageOrigin(), Number(ts) || 0);
+  }
+  return api;
+})();
+
   // =========================================================================
   // 6. Same-Origin Gemini Backend RPC Layer
   // =========================================================================
@@ -1056,7 +1614,64 @@
     };
   }
 
+  function applyEnterprisePoll(sess, mapped) {
+    const panelKind = String((mapped && mapped.panelKind) || 'IDLE');
+    const kind = panelKind === 'WORKING' ? 'WORKING' : panelKind === 'APPROVAL' ? 'APPROVAL' : panelKind === 'ERROR' ? 'ERROR' : 'IDLE';
+    sess.surface = 'enterprise';
+    sess.kind = kind;
+    sess.candState = mapped.candState || (kind === 'WORKING' ? [1] : [2]);
+    sess.respId = mapped.respId || sess.respId || null;
+    sess.stepCount = Number(mapped.stepCount || 0);
+    sess.lastStep = String(mapped.lastStep || '');
+    sess.respTail = String(mapped.respTail || '');
+    if (mapped.promptHead) sess.promptHead = String(mapped.promptHead).slice(0, 200);
+    if (mapped.agentId) sess.agentId = String(mapped.agentId);
+    sess.lastPollTs = Math.floor(Date.now() / 1000);
+    sess.err = null;
+  }
+
+  async function scanEnterpriseQuota() {
+    if (state.busy.quotaScan || state.destroyed) return;
+    state.busy.quotaScan = true;
+    state.busy.currentOp = 'Updating Enterprise quota…';
+    renderTopBar();
+    try {
+      const report = await ZF_ENTERPRISE.quotaReport();
+      const acct = Number(report.authuser || 0);
+      const prev = state.accounts[acct] || {};
+      for (const k of Object.keys(state.accounts)) {
+        if (Number(k) !== acct) delete state.accounts[k];
+      }
+      state.accounts[acct] = {
+        acct,
+        email: null,
+        gaiaId: null,
+        surface: 'enterprise',
+        tier: null,
+        planLabel: 'Enterprise',
+        isDasher: false,
+        hasPools: false,
+        pools: {},
+        quotaNote: 'Enterprise · server-enforced quota',
+        reasons: Array.isArray(report.reasons) ? report.reasons : [],
+        targetWorkers: typeof prev.targetWorkers === 'number' ? prev.targetWorkers : acctSessions(acct).length,
+        lastQuotaTs: Date.now(),
+        err: report.error || null,
+      };
+      state.lastQuotaPollTs = Date.now();
+      persistState();
+      addLog('ok', 'Refreshed Enterprise quota (server-enforced).');
+    } catch (e) {
+      addLog('err', `Enterprise quota error: ${e}`);
+    } finally {
+      state.busy.quotaScan = false;
+      state.busy.currentOp = '';
+      renderAll();
+    }
+  }
+
   async function scanAllQuotas(maxProbe = 15) {
+    if (isEnterpriseSurface()) return scanEnterpriseQuota();
     if (state.busy.quotaScan || state.captchaGate.active) return;
     state.busy.quotaScan = true;
     state.busy.currentOp = 'Updating quotas…';
@@ -1247,6 +1862,13 @@
   async function fetchSessionFullHistory(key, maxTurns = 20) {
     const s = state.sessions[key];
     if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
+    if (s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId)))) {
+      try {
+        const got = await ZF_ENTERPRISE.getTask({ taskId: String(s.convId), agentId: s.agentId || '' });
+        if (got && got.ok && got.mapped) applyEnterprisePoll(s, got.mapped);
+      } catch (_) {}
+      return;
+    }
     try {
       const r = await batchRpc(
         s.acct,
@@ -1348,9 +1970,22 @@
       for (let i = 0; i < targets.length; i++) {
         if (state.captchaGate.active || state.destroyed) break;
         const s = targets[i];
-        const key = `${s.acct}:${s.convId}`;
-        if (!state.sessions[key]) continue;
+        const legacyKey = `${s.acct}:${s.convId}`;
+        const key = s.storageKey || (s.surface === 'enterprise' ? `ent:${s.acct}:${s.convId}` : legacyKey);
+        if (!state.sessions[key] && !state.sessions[legacyKey]) continue;
         try {
+          const enterpriseSession = s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId || '')));
+          if (enterpriseSession) {
+            const got = await ZF_ENTERPRISE.getTask({ taskId: String(s.convId), agentId: s.agentId || '' });
+            const prevKind = s.kind;
+            if (!(got && got.ok && got.mapped)) throw new Error((got && got.error) || 'enterprise_poll_failed');
+            applyEnterprisePoll(s, got.mapped);
+            touchedAccts.add(s.acct);
+            if (s.kind === 'APPROVAL') newlyApprovals.push(s);
+            if (prevKind !== s.kind && prevKind !== 'UNKNOWN') {
+              addLog(s.kind === 'ERROR' || s.kind === 'APPROVAL' ? 'warn' : 'info', `${s.name} (Enterprise u/${s.acct}): ${prevKind} -> ${s.kind}`);
+            }
+          } else {
           const r = await batchRpc(
             s.acct,
             'hNvQHb',
@@ -1368,6 +2003,7 @@
               s.kind === 'DONE+DL' ? 'ok' : s.kind === 'ZOMBIE' || s.kind === 'APPROVAL' ? 'warn' : 'info',
               `${s.name} (u/${s.acct}): ${prevKind} -> ${s.kind}${s.lastStep ? ' · ' + s.lastStep.slice(0, 65) : ''}`
             );
+          }
           }
         } catch (e) {
           if (/CAPTCHA|SORRY|429/.test(String(e))) break;
@@ -1671,7 +2307,57 @@
         renderTopBar();
 
         try {
-          if (act.type === 'APPROVE') {
+          if (isEnterpriseSurface() && (act.type === 'APPROVE' || act.type === 'PROVISION_WORKER')) {
+            if (act.type === 'APPROVE') {
+              const res = await ZF_ENTERPRISE.resumeTask({ taskId: String(act.convId || ''), agentId: act.agentId || '' });
+              state.lastAcctActionTs[acct] = Date.now();
+              addLog(res && res.ok ? 'ok' : 'warn', res && res.ok ? `Resumed Enterprise task ${act.name}.` : `Enterprise resume failed on ${act.name}.`);
+              if (res && res.ok) await pollAllSessions(act.storageKey || `ent:${acct}:${act.convId}`);
+            } else {
+              const initMsg = 'Ready for task assignment — reply "READY".';
+              const res = await ZF_ENTERPRISE.createTask({ prompt: initMsg, model: '4 Neon', effort: 'high', approvalMode: 'AUTO' });
+              state.lastAcctActionTs[acct] = Date.now();
+              if (res && res.ok && res.taskId) {
+                const existingNames = new Set(acctSessions(acct).map((s) => s.name));
+                let idx = 2;
+                let label = `u${acct}`;
+                while (existingNames.has(label)) {
+                  label = `u${acct}_${idx}`;
+                  idx++;
+                }
+                const key = `ent:${acct}:${res.taskId}`;
+                state.sessions[key] = {
+                  acct,
+                  convId: String(res.taskId),
+                  name: label,
+                  title: 'Enterprise worker',
+                  surface: 'enterprise',
+                  storageKey: key,
+                  agentId: res.agentId || '',
+                  kind: 'WORKING',
+                  candState: [1],
+                  respId: null,
+                  stepCount: 1,
+                  lastStep: 'QUEUED',
+                  steps: [],
+                  respTail: 'state=QUEUED',
+                  respFull: '',
+                  dlUrls: [],
+                  zipNames: [],
+                  tsSec: Math.floor(Date.now() / 1000),
+                  lastChangeTs: Math.floor(Date.now() / 1000),
+                  firstSeenTs: Math.floor(Date.now() / 1000),
+                  lastPollTs: Math.floor(Date.now() / 1000),
+                  ackedRespId: null,
+                  draining: false,
+                };
+                persistState();
+                addLog('ok', `Provisioned Enterprise worker ${label} on u/${acct}.`);
+              } else {
+                addLog('warn', `Enterprise provision failed on u/${acct}.`);
+              }
+            }
+          } else if (act.type === 'APPROVE') {
             const chk = await batchRpc(acct, 'hNvQHb', [`c_${act.convId}`, 1, null, 1, [0], [4], null, 1], `/u/${acct}/app/${act.convId}`);
             const cs = chk.parsed?.[0]?.[0]?.[3]?.[0]?.[0]?.[8];
             if (cs && cs[0] === 1) {
@@ -1867,7 +2553,7 @@
   // =========================================================================
   // 8. Compact Dark Telemetry Stylesheet (loaded from panel/panel.css)
   // =========================================================================
-  const PANEL_CSS = "html, body {\n  margin: 0 !important;\n  padding: 0 !important;\n  background: #0b0f17 !important;\n  color: #e6edf7 !important;\n  font-family: Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif !important;\n  height: 100% !important;\n  overflow: hidden !important;\n}\n#zed-fleet-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  display: flex;\n  flex-direction: column;\n  background: #0b0f17;\n  color: #e6edf7;\n  font-size: 12.5px;\n  line-height: 1.35;\n}\n#zed-fleet-root * { box-sizing: border-box; }\n/* Permanent, always-visible high-contrast scrollbars across all scrollable regions */\n#zed-fleet-root .zf-main,\n#zed-fleet-root .zf-log-panel,\n#zed-fleet-root .zf-modal,\n#zed-fleet-root .zf-hist-list,\n#zed-fleet-root .zf-pre {\n  scrollbar-gutter: stable;\n  scrollbar-width: auto;\n  scrollbar-color: #64748b #0f172a;\n}\n#zed-fleet-root ::-webkit-scrollbar {\n  width: 11px;\n  height: 11px;\n}\n#zed-fleet-root ::-webkit-scrollbar-track {\n  background: #0f172a;\n  border-left: 1px solid #1e293b;\n  border-radius: 6px;\n}\n#zed-fleet-root ::-webkit-scrollbar-thumb {\n  background: #475569;\n  border-radius: 6px;\n  border: 2px solid #0f172a;\n}\n#zed-fleet-root ::-webkit-scrollbar-thumb:hover {\n  background: #64748b;\n}\n#zed-fleet-root ::-webkit-scrollbar-corner {\n  background: #0f172a;\n}\n.zf-topbar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 14px;\n  background: #111827;\n  border-bottom: 1px solid #1f2937;\n  flex-shrink: 0;\n}\n.zf-brand {\n  font-weight: 700;\n  font-size: 14px;\n  color: #f8fafc;\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  margin-right: 4px;\n}\n.zf-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 7px #22c55e; }\n.zf-dot.paused { background: #f59e0b; box-shadow: 0 0 7px #f59e0b; }\n.zf-dot.captcha { background: #ef4444; box-shadow: 0 0 9px #ef4444; }\n.zf-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }\n.zf-pill {\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 600;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n  cursor: pointer;\n  user-select: none;\n}\n.zf-pill.active { border-color: #60a5fa; background: #1d4ed8; color: #fff; }\n.zf-pill.working { color: #4ade80; border-color: #166534; background: #052e16; }\n.zf-pill.dl { color: #38bdf8; border-color: #0369a1; background: #082f49; }\n.zf-pill.approval { color: #fb923c; border-color: #c2410c; background: #431407; }\n.zf-pill.resume { color: #facc15; border-color: #a16207; background: #422006; }\n.zf-pill.zombie { color: #f87171; border-color: #b91c1c; background: #450a0a; }\n.zf-pill.free { color: #a78bfa; border-color: #5b21b6; background: #2e1065; }\n.zf-spacer { flex: 1; }\n.zf-btn {\n  padding: 4px 9px;\n  border-radius: 6px;\n  border: 1px solid #334155;\n  background: #1e293b;\n  color: #e2e8f0;\n  font-size: 11.5px;\n  font-weight: 600;\n  cursor: pointer;\n  transition: background 0.12s;\n}\n.zf-btn:hover { background: #334155; }\n.zf-btn:disabled { opacity: 0.4; cursor: not-allowed; }\n.zf-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }\n.zf-btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }\n.zf-btn.ok { background: #059669; border-color: #10b981; color: #fff; }\n.zf-btn.xs { padding: 2px 7px; font-size: 11px; }\n\n.zf-main {\n  flex: 1;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  padding: 10px 14px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.zf-section-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 6px;\n}\n.zf-section-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.7px;\n  color: #94a3b8;\n}\n\n/* Ultra-Compact Account Quota Cards */\n.zf-acct-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));\n  gap: 7px;\n}\n.zf-acct-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-acct-card.dasher { opacity: 0.55; border-style: dashed; }\n.zf-acct-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-acct-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }\n.zf-acct-id { font-weight: 700; font-size: 12.5px; color: #f8fafc; flex-shrink: 0; }\n.zf-acct-email { font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.zf-plan-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  flex-shrink: 0;\n}\n.zf-plan-ultra { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; }\n.zf-plan-pro { background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; }\n.zf-plan-other { background: #1f2937; color: #9ca3af; border: 1px solid #374151; }\n\n.zf-quota-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }\n.zf-qcol { display: flex; flex-direction: column; gap: 2px; }\n.zf-qmeta { display: flex; justify-content: space-between; font-size: 10.5px; color: #cbd5e1; }\n.zf-qreset { color: #f87171; font-weight: 700; font-size: 10px; }\n.zf-bar-track { height: 4px; border-radius: 999px; background: #1e293b; overflow: hidden; }\n.zf-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }\n.zf-bar-low { background: #22c55e; }\n.zf-bar-mid { background: #f59e0b; }\n.zf-bar-high { background: #ef4444; }\n\n.zf-acct-row3 {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  font-size: 10.5px;\n  color: #94a3b8;\n  padding-top: 2px;\n  border-top: 1px solid #1a2234;\n}\n.zf-drain-tag { color: #fbbf24; font-weight: 600; }\n.zf-wbtns { display: flex; gap: 4px; flex-shrink: 0; }\n\n/* Compact Filter Bar */\n.zf-controls-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 6px 10px;\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n}\n.zf-input, .zf-select {\n  background: #0f172a;\n  color: #f1f5f9;\n  border: 1px solid #334155;\n  border-radius: 6px;\n  padding: 4px 8px;\n  font-size: 11.5px;\n  font-family: inherit;\n}\n.zf-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; user-select: none; }\n\n/* Clean Session Grid (Status Update Line + Inspect Only) */\n.zf-sess-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));\n  gap: 8px;\n}\n.zf-sess-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-sess-card.kind-WORKING { border-left: 3px solid #22c55e; }\n.zf-sess-card.kind-DONE-DL { border-left: 3px solid #38bdf8; }\n.zf-sess-card.kind-APPROVAL { border-left: 3px solid #fb923c; box-shadow: 0 0 0 1px rgba(251,146,60,0.35); }\n.zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }\n.zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }\n.zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }\n.zf-sess-card.kind-COOLDOWN { border-left: 3px solid #f59e0b; opacity: 0.78; border-style: dashed; }\n.zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }\n.zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }\n.zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; flex-shrink: 0; }\n.zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; flex-shrink: 0; }\n.zf-proj-badge {\n  font-size: 10px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 4px;\n  border: 1px solid #334155;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 110px;\n}\n.zf-sess-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }\n.zf-state-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  white-space: nowrap;\n}\n.zf-st-WORKING { background: #052e16; color: #4ade80; border: 1px solid #166534; }\n.zf-st-DONE-DL { background: #082f49; color: #38bdf8; border: 1px solid #0284c7; }\n.zf-st-APPROVAL { background: #431407; color: #fb923c; border: 1px solid #ea580c; }\n.zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }\n.zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }\n.zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }\n.zf-st-COOLDOWN { background: #451a03; color: #fcd34d; border: 1px solid #b45309; }\n.zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }\n.zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }\n.zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }\n\n.zf-step-line {\n  background: #0f172a;\n  border: 1px solid #1e293b;\n  border-radius: 5px;\n  padding: 5px 8px;\n  font-size: 11.5px;\n  color: #e2e8f0;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.zf-step-line.idle { color: #94a3b8; }\n.zf-sess-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: #64748b; }\n\n.zf-log-panel {\n  background: #0f172a;\n  border: 1px solid #1f2937;\n  border-radius: 7px;\n  padding: 6px 9px;\n  max-height: 110px;\n  overflow-y: scroll;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 10.5px;\n}\n.zf-log-row { padding: 1px 0; display: flex; gap: 7px; }\n.zf-log-ts { color: #64748b; flex-shrink: 0; }\n.zf-log-ok { color: #4ade80; }\n.zf-log-warn { color: #fbbf24; }\n.zf-log-err { color: #f87171; }\n.zf-log-info { color: #cbd5e1; }\n\n.zf-overlay {\n  position: fixed;\n  inset: 0;\n  background: rgba(2, 6, 23, 0.78);\n  z-index: 2147483500;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 20px;\n}\n.zf-modal {\n  background: #111827;\n  border: 1px solid #334155;\n  border-radius: 10px;\n  padding: 16px 18px;\n  max-width: 820px;\n  width: 100%;\n  max-height: 90vh;\n  overflow-y: scroll;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-shadow: 0 20px 50px rgba(0,0,0,0.6);\n}\n.zf-modal.inspect {\n  overflow: hidden;\n  height: 88vh;\n}\n.zf-hist-list {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  flex: 1 1 auto;\n  min-height: 160px;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  padding-right: 4px;\n}\n.zf-hist-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-hist-item.turn { border-left: 3px solid #3b82f6; }\n.zf-hist-item.turn.current { border-left: 3px solid #22c55e; }\n.zf-hist-item.action { border-left: 3px solid #f59e0b; background: #121622; }\n.zf-hist-item.action.act-approve { border-left-color: #10b981; }\n.zf-hist-item.action.act-resume { border-left-color: #facc15; }\n.zf-hist-item.action.act-danger { border-left-color: #ef4444; }\n.zf-hist-item.action.act-manual { border-left-color: #a78bfa; }\n.zf-hist-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  font-size: 11px;\n}\n.zf-hist-title { font-weight: 700; color: #e2e8f0; }\n.zf-hist-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #64748b; }\n.zf-hist-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n}\n.zf-hist-tag.act-resume { background: #422006; color: #fde047; border-color: #a16207; }\n.zf-hist-tag.act-approve { background: #064e3b; color: #6ee7b7; border-color: #059669; }\n.zf-hist-tag.act-danger { background: #450a0a; color: #fca5a5; border-color: #b91c1c; }\n.zf-hist-tag.act-manual { background: #2e1065; color: #d8b4fe; border-color: #7c3aed; }\n.zf-hist-sub { font-size: 10.5px; color: #94a3b8; word-break: break-word; }\n.zf-hist-note-row {\n  display: flex;\n  gap: 6px;\n  align-items: center;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n  padding-top: 8px;\n  border-top: 1px solid #1f2937;\n}\n.zf-modal.captcha { border-color: #ef4444; box-shadow: 0 0 30px rgba(239,68,68,0.35); }\n.zf-pre {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 9px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 11px;\n  white-space: pre-wrap;\n  word-break: break-word;\n  max-height: 300px;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  color: #cbd5e1;\n  margin: 0;\n}\n.zf-res-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));\n  gap: 7px;\n}\n.zf-res-card {\n  background: #111827;\n  border: 1px solid #1e293b;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-res-card.compute {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0f1b2d 0%, #111827 100%);\n}\n.zf-res-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.zf-res-title {\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #e2e8f0;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.zf-lane-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  letter-spacing: 0.03em;\n  background: #1e293b;\n  color: #93c5fd;\n}\n.zf-lane-tag.b1 { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }\n.zf-lane-tag.b2-held { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }\n.zf-lane-tag.b2-active { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }\n.zf-lane-tag.compute { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }\n.zf-res-sub {\n  font-size: 10px;\n  color: #94a3b8;\n}\n.zf-res-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n}\n.zf-rchip {\n  font-size: 10px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  padding: 2px 6px;\n  border-radius: 5px;\n  border: 1px solid #334155;\n  background: #0b1220;\n  color: #cbd5e1;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.zf-rchip.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.09); }\n.zf-rchip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.10); }\n.zf-rchip.miss { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.10); }\n.zf-rchip.dim { border-color: #1e293b; color: #64748b; background: #0f172a; }\n.zf-rchip.cu { border-color: rgba(56,189,248,0.45); color: #7dd3fc; background: rgba(56,189,248,0.09); }\n.zf-rchip.cu-busy { border-color: rgba(34,197,94,0.55); color: #86efac; background: rgba(34,197,94,0.14); }\n.zf-gap-btn {\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 8px;\n  border-radius: 999px;\n  border: 1px solid rgba(245,158,11,0.55);\n  background: rgba(245,158,11,0.14);\n  color: #fcd34d;\n  cursor: pointer;\n}\n.zf-gap-btn:hover { background: rgba(245,158,11,0.24); }\n.zf-gap-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-workers-divider {\n  border: 0;\n  border-top: 1px solid #1e293b;\n  margin: 14px 0 12px 0;\n  position: relative;\n}\n.zf-svc-chip {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  letter-spacing: 0.02em;\n}\n.zf-svc-chip.pi-api { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.38); }\n.zf-svc-chip.pi-oauth { background: rgba(139,92,246,0.16); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.38); }\n.zf-svc-chip.agy { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.38); }\n.zf-svc-chip.colab { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); }\n.zf-sess-card.compute-card {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0d1929 0%, #111827 100%);\n}\n.zf-sess-card.compute-card.kind-WORKING {\n  border-color: #38bdf8;\n}\n";
+  const PANEL_CSS = "html, body {\n  margin: 0 !important;\n  padding: 0 !important;\n  background: #0b0f17 !important;\n  color: #e6edf7 !important;\n  font-family: Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif !important;\n  height: 100% !important;\n  overflow: hidden !important;\n}\n#zed-fleet-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  display: flex;\n  flex-direction: column;\n  background: #0b0f17;\n  color: #e6edf7;\n  font-size: 12.5px;\n  line-height: 1.35;\n}\n#zed-fleet-root * { box-sizing: border-box; }\n/* Permanent, always-visible high-contrast scrollbars across all scrollable regions */\n#zed-fleet-root .zf-main,\n#zed-fleet-root .zf-log-panel,\n#zed-fleet-root .zf-modal,\n#zed-fleet-root .zf-hist-list,\n#zed-fleet-root .zf-pre {\n  scrollbar-gutter: stable;\n  scrollbar-width: auto;\n  scrollbar-color: #64748b #0f172a;\n}\n#zed-fleet-root ::-webkit-scrollbar {\n  width: 11px;\n  height: 11px;\n}\n#zed-fleet-root ::-webkit-scrollbar-track {\n  background: #0f172a;\n  border-left: 1px solid #1e293b;\n  border-radius: 6px;\n}\n#zed-fleet-root ::-webkit-scrollbar-thumb {\n  background: #475569;\n  border-radius: 6px;\n  border: 2px solid #0f172a;\n}\n#zed-fleet-root ::-webkit-scrollbar-thumb:hover {\n  background: #64748b;\n}\n#zed-fleet-root ::-webkit-scrollbar-corner {\n  background: #0f172a;\n}\n.zf-topbar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 14px;\n  background: #111827;\n  border-bottom: 1px solid #1f2937;\n  flex-shrink: 0;\n}\n.zf-brand {\n  font-weight: 700;\n  font-size: 14px;\n  color: #f8fafc;\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  margin-right: 4px;\n}\n.zf-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 7px #22c55e; }\n.zf-dot.paused { background: #f59e0b; box-shadow: 0 0 7px #f59e0b; }\n.zf-dot.captcha { background: #ef4444; box-shadow: 0 0 9px #ef4444; }\n.zf-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }\n.zf-pill {\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 600;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n  cursor: pointer;\n  user-select: none;\n}\n.zf-pill.active { border-color: #60a5fa; background: #1d4ed8; color: #fff; }\n.zf-pill.working { color: #4ade80; border-color: #166534; background: #052e16; }\n.zf-pill.dl { color: #38bdf8; border-color: #0369a1; background: #082f49; }\n.zf-pill.approval { color: #fb923c; border-color: #c2410c; background: #431407; }\n.zf-pill.resume { color: #facc15; border-color: #a16207; background: #422006; }\n.zf-pill.zombie { color: #f87171; border-color: #b91c1c; background: #450a0a; }\n.zf-pill.free { color: #a78bfa; border-color: #5b21b6; background: #2e1065; }\n.zf-spacer { flex: 1; }\n.zf-btn {\n  padding: 4px 9px;\n  border-radius: 6px;\n  border: 1px solid #334155;\n  background: #1e293b;\n  color: #e2e8f0;\n  font-size: 11.5px;\n  font-weight: 600;\n  cursor: pointer;\n  transition: background 0.12s;\n}\n.zf-btn:hover { background: #334155; }\n.zf-btn:disabled { opacity: 0.4; cursor: not-allowed; }\n.zf-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }\n.zf-btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }\n.zf-btn.ok { background: #059669; border-color: #10b981; color: #fff; }\n.zf-btn.xs { padding: 2px 7px; font-size: 11px; }\n\n.zf-main {\n  flex: 1;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  padding: 10px 14px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.zf-section-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 6px;\n}\n.zf-section-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.7px;\n  color: #94a3b8;\n}\n\n/* Ultra-Compact Account Quota Cards */\n.zf-acct-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));\n  gap: 7px;\n}\n.zf-acct-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-acct-card.dasher { opacity: 0.55; border-style: dashed; }\n.zf-acct-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-acct-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }\n.zf-acct-id { font-weight: 700; font-size: 12.5px; color: #f8fafc; flex-shrink: 0; }\n.zf-acct-email { font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.zf-plan-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  flex-shrink: 0;\n}\n.zf-plan-ultra { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; }\n.zf-plan-pro { background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; }\n.zf-plan-other { background: #1f2937; color: #9ca3af; border: 1px solid #374151; }\n.zf-plan-enterprise { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }\n\n.zf-quota-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }\n.zf-qcol { display: flex; flex-direction: column; gap: 2px; }\n.zf-qmeta { display: flex; justify-content: space-between; font-size: 10.5px; color: #cbd5e1; }\n.zf-qreset { color: #f87171; font-weight: 700; font-size: 10px; }\n.zf-bar-track { height: 4px; border-radius: 999px; background: #1e293b; overflow: hidden; }\n.zf-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }\n.zf-bar-low { background: #22c55e; }\n.zf-bar-mid { background: #f59e0b; }\n.zf-bar-high { background: #ef4444; }\n\n.zf-acct-row3 {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  font-size: 10.5px;\n  color: #94a3b8;\n  padding-top: 2px;\n  border-top: 1px solid #1a2234;\n}\n.zf-drain-tag { color: #fbbf24; font-weight: 600; }\n.zf-wbtns { display: flex; gap: 4px; flex-shrink: 0; }\n\n/* Compact Filter Bar */\n.zf-controls-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 6px 10px;\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n}\n.zf-input, .zf-select {\n  background: #0f172a;\n  color: #f1f5f9;\n  border: 1px solid #334155;\n  border-radius: 6px;\n  padding: 4px 8px;\n  font-size: 11.5px;\n  font-family: inherit;\n}\n.zf-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; user-select: none; }\n\n/* Clean Session Grid (Status Update Line + Inspect Only) */\n.zf-sess-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));\n  gap: 8px;\n}\n.zf-sess-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-sess-card.kind-WORKING { border-left: 3px solid #22c55e; }\n.zf-sess-card.kind-DONE-DL { border-left: 3px solid #38bdf8; }\n.zf-sess-card.kind-APPROVAL { border-left: 3px solid #fb923c; box-shadow: 0 0 0 1px rgba(251,146,60,0.35); }\n.zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }\n.zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }\n.zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }\n.zf-sess-card.kind-COOLDOWN { border-left: 3px solid #f59e0b; opacity: 0.78; border-style: dashed; }\n.zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }\n.zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }\n.zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; flex-shrink: 0; }\n.zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; flex-shrink: 0; }\n.zf-proj-badge {\n  font-size: 10px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 4px;\n  border: 1px solid #334155;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 110px;\n}\n.zf-sess-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }\n.zf-state-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  white-space: nowrap;\n}\n.zf-st-WORKING { background: #052e16; color: #4ade80; border: 1px solid #166534; }\n.zf-st-DONE-DL { background: #082f49; color: #38bdf8; border: 1px solid #0284c7; }\n.zf-st-APPROVAL { background: #431407; color: #fb923c; border: 1px solid #ea580c; }\n.zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }\n.zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }\n.zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }\n.zf-st-COOLDOWN { background: #451a03; color: #fcd34d; border: 1px solid #b45309; }\n.zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }\n.zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }\n.zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }\n\n.zf-step-line {\n  background: #0f172a;\n  border: 1px solid #1e293b;\n  border-radius: 5px;\n  padding: 5px 8px;\n  font-size: 11.5px;\n  color: #e2e8f0;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.zf-step-line.idle { color: #94a3b8; }\n.zf-sess-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: #64748b; }\n\n.zf-log-panel {\n  background: #0f172a;\n  border: 1px solid #1f2937;\n  border-radius: 7px;\n  padding: 6px 9px;\n  max-height: 110px;\n  overflow-y: scroll;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 10.5px;\n}\n.zf-log-row { padding: 1px 0; display: flex; gap: 7px; }\n.zf-log-ts { color: #64748b; flex-shrink: 0; }\n.zf-log-ok { color: #4ade80; }\n.zf-log-warn { color: #fbbf24; }\n.zf-log-err { color: #f87171; }\n.zf-log-info { color: #cbd5e1; }\n\n.zf-overlay {\n  position: fixed;\n  inset: 0;\n  background: rgba(2, 6, 23, 0.78);\n  z-index: 2147483500;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 20px;\n}\n.zf-modal {\n  background: #111827;\n  border: 1px solid #334155;\n  border-radius: 10px;\n  padding: 16px 18px;\n  max-width: 820px;\n  width: 100%;\n  max-height: 90vh;\n  overflow-y: scroll;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-shadow: 0 20px 50px rgba(0,0,0,0.6);\n}\n.zf-modal.inspect {\n  overflow: hidden;\n  height: 88vh;\n}\n.zf-hist-list {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  flex: 1 1 auto;\n  min-height: 160px;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  padding-right: 4px;\n}\n.zf-hist-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-hist-item.turn { border-left: 3px solid #3b82f6; }\n.zf-hist-item.turn.current { border-left: 3px solid #22c55e; }\n.zf-hist-item.action { border-left: 3px solid #f59e0b; background: #121622; }\n.zf-hist-item.action.act-approve { border-left-color: #10b981; }\n.zf-hist-item.action.act-resume { border-left-color: #facc15; }\n.zf-hist-item.action.act-danger { border-left-color: #ef4444; }\n.zf-hist-item.action.act-manual { border-left-color: #a78bfa; }\n.zf-hist-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  font-size: 11px;\n}\n.zf-hist-title { font-weight: 700; color: #e2e8f0; }\n.zf-hist-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #64748b; }\n.zf-hist-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n}\n.zf-hist-tag.act-resume { background: #422006; color: #fde047; border-color: #a16207; }\n.zf-hist-tag.act-approve { background: #064e3b; color: #6ee7b7; border-color: #059669; }\n.zf-hist-tag.act-danger { background: #450a0a; color: #fca5a5; border-color: #b91c1c; }\n.zf-hist-tag.act-manual { background: #2e1065; color: #d8b4fe; border-color: #7c3aed; }\n.zf-hist-sub { font-size: 10.5px; color: #94a3b8; word-break: break-word; }\n.zf-hist-note-row {\n  display: flex;\n  gap: 6px;\n  align-items: center;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n  padding-top: 8px;\n  border-top: 1px solid #1f2937;\n}\n.zf-modal.captcha { border-color: #ef4444; box-shadow: 0 0 30px rgba(239,68,68,0.35); }\n.zf-pre {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 9px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 11px;\n  white-space: pre-wrap;\n  word-break: break-word;\n  max-height: 300px;\n  overflow-y: scroll;\n  overflow-anchor: none;\n  color: #cbd5e1;\n  margin: 0;\n}\n.zf-res-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));\n  gap: 7px;\n}\n.zf-res-card {\n  background: #111827;\n  border: 1px solid #1e293b;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-res-card.compute {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0f1b2d 0%, #111827 100%);\n}\n.zf-res-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.zf-res-title {\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #e2e8f0;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.zf-lane-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  letter-spacing: 0.03em;\n  background: #1e293b;\n  color: #93c5fd;\n}\n.zf-lane-tag.b1 { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }\n.zf-lane-tag.b2-held { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }\n.zf-lane-tag.b2-active { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }\n.zf-lane-tag.compute { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }\n.zf-res-sub {\n  font-size: 10px;\n  color: #94a3b8;\n}\n.zf-res-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n}\n.zf-rchip {\n  font-size: 10px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  padding: 2px 6px;\n  border-radius: 5px;\n  border: 1px solid #334155;\n  background: #0b1220;\n  color: #cbd5e1;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.zf-rchip.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.09); }\n.zf-rchip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.10); }\n.zf-rchip.miss { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.10); }\n.zf-rchip.dim { border-color: #1e293b; color: #64748b; background: #0f172a; }\n.zf-rchip.cu { border-color: rgba(56,189,248,0.45); color: #7dd3fc; background: rgba(56,189,248,0.09); }\n.zf-rchip.cu-busy { border-color: rgba(34,197,94,0.55); color: #86efac; background: rgba(34,197,94,0.14); }\n.zf-gap-btn {\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 8px;\n  border-radius: 999px;\n  border: 1px solid rgba(245,158,11,0.55);\n  background: rgba(245,158,11,0.14);\n  color: #fcd34d;\n  cursor: pointer;\n}\n.zf-gap-btn:hover { background: rgba(245,158,11,0.24); }\n.zf-gap-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-workers-divider {\n  border: 0;\n  border-top: 1px solid #1e293b;\n  margin: 14px 0 12px 0;\n  position: relative;\n}\n.zf-svc-chip {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  letter-spacing: 0.02em;\n}\n.zf-svc-chip.pi-api { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.38); }\n.zf-svc-chip.pi-oauth { background: rgba(139,92,246,0.16); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.38); }\n.zf-svc-chip.agy { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.38); }\n.zf-svc-chip.colab { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); }\n.zf-sess-card.compute-card {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0d1929 0%, #111827 100%);\n}\n.zf-sess-card.compute-card.kind-WORKING {\n  border-color: #38bdf8;\n}\n";
 
   // =========================================================================
   // 9. Mount & Reactive Renderers (Zero innerHTML)
@@ -2168,8 +2854,10 @@
       const freeCnt = list.filter((s) => !s.convId || s.kind === 'FREE').length;
       const drainingCnt = list.filter((s) => s.draining).length;
       const target = ensureTargetWorkers(a.acct);
-      const planCls =
-        a.planLabel === 'AI Ultra' ? 'zf-plan-ultra' : a.planLabel === 'AI Pro' ? 'zf-plan-pro' : 'zf-plan-other';
+      const enterprise = a.surface === 'enterprise' || a.planLabel === 'Enterprise';
+      const planCls = enterprise
+        ? 'zf-plan-enterprise'
+        : a.planLabel === 'AI Ultra' ? 'zf-plan-ultra' : a.planLabel === 'AI Pro' ? 'zf-plan-pro' : 'zf-plan-other';
 
       const countNode = el(
         'span',
@@ -2187,12 +2875,14 @@
           el(
             'div',
             { className: 'zf-acct-left', title: a.email || `u/${a.acct}` },
-            el('span', { className: 'zf-acct-id', text: `u/${a.acct}` }),
+            el('span', { className: 'zf-acct-id', text: enterprise ? `Enterprise u/${a.acct}` : `u/${a.acct}` }),
             a.email ? el('span', { className: 'zf-acct-email', text: a.email.split('@')[0] }) : null
           ),
           el('span', { className: `zf-plan-badge ${planCls}`, text: a.planLabel })
         ),
-        a.hasPools
+        enterprise
+          ? el('div', { style: { fontSize: '10.5px', color: '#fbbf24' }, text: a.quotaNote || 'Enterprise · server-enforced quota' })
+          : a.hasPools
           ? el(
               'div',
               { className: 'zf-quota-pair' },
@@ -3378,7 +4068,8 @@
         const convId = it.convId ? String(it.convId).replace(/^c_/, '') : null;
         const wName = String(it.name || (convId ? `u${acct}_${convId.slice(0, 6)}` : ''));
         if (!convId && !wName) continue;
-        const key = slotKeyFor(acct, convId, wName);
+        const seededSurface = it.surface || (isEnterpriseSurface() && convId && /^\d+$/.test(String(convId)) ? 'enterprise' : 'consumer');
+        const key = it.storageKey || slotKeyFor(acct, convId, wName, seededSurface);
         incomingKeys.add(key);
         const rawKind = convId ? String(it.kind || 'UNKNOWN') : 'FREE';
         const mappedKind =
@@ -3426,6 +4117,9 @@
             ackedRespId: it.ackedRespId || null,
             draining: false,
             history: [],
+            surface: seededSurface,
+            storageKey: it.storageKey || key,
+            agentId: it.agentId ? String(it.agentId) : '',
           };
           const firstTurn = convId ? makeTurnHistoryEntry(initSess) : null;
           initSess.history = mergeWorkerHistory(Array.isArray(it.history) ? it.history : [], firstTurn ? [firstTurn] : []);

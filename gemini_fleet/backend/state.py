@@ -9,6 +9,7 @@ from typing import Any
 
 from ..browser import ab_eval, broadcast_panel_sync
 import hashlib
+from ..surfaces import SURFACE_CONSUMER, SURFACE_ENTERPRISE, parse_fleet_url, prefer_state_key, state_key, worker_url
 from ..config import (
     MAX_WORKERS_PER_ACCOUNT,
     PANEL_STORAGE_KEY,
@@ -21,6 +22,15 @@ from ..config import (
     sanitize_project_name,
     state_lock,
 )
+
+
+def _copy_surface_fields(src: dict[str, Any], dest: dict[str, Any]) -> None:
+    """Keep Enterprise routing fields on session rows. Consumer rows stay unchanged."""
+    surface = str(src.get("surface") or "")
+    if surface in (SURFACE_CONSUMER, SURFACE_ENTERPRISE):
+        dest["surface"] = surface
+    if src.get("agentId"):
+        dest["agentId"] = str(src["agentId"])
 
 
 def load_state() -> dict[str, Any]:
@@ -247,11 +257,11 @@ def record_conv_action(
 ) -> dict[str, Any]:
     """Persist an action event into a conversation's Inspect history and optionally broadcast to the live panel."""
     cid = str(conv_id).replace("c_", "", 1)
-    key = f"{int(acct)}:{cid}"
     ev = make_action_history_entry(action, summary, actor=actor, detail=detail, meta=meta)
     with state_lock():
         st = load_state()
         convs = st.setdefault("convs", {})
+        key = prefer_state_key(convs, int(acct), cid)
         cur = convs.get(key) or {
             "name": name or f"u{int(acct)}_{cid[:6]}",
             "acct": int(acct),
@@ -302,6 +312,7 @@ def load_sessions_raw() -> list[dict[str, Any]]:
         name = str(entry.get("name") or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_slot"))
         proj = sanitize_project_name(entry.get("project")) if cid else None
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
+        _copy_surface_fields(entry, rec)
         if cid and entry.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
         elif not cid:
@@ -331,6 +342,7 @@ def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
         seen_names.add((acct, name))
         proj = sanitize_project_name(e.get("project")) if cid else None
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
+        _copy_surface_fields(e, rec)
         if cid and e.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
         elif not cid:
@@ -432,7 +444,7 @@ def compact_account_slots(
 def prune_orphan_state(st: dict[str, Any], live_entries: list[dict[str, Any]]) -> dict[str, int]:
     """Remove orphaned conversation/ack/retry entries from ``STATE_FILE`` no longer in ``SESSIONS_FILE``."""
     live_keys = {
-        f"{int(e['acct'])}:{str(e['convId']).replace('c_', '', 1)}"
+        state_key(int(e["acct"]), str(e["convId"]), str(e.get("surface") or SURFACE_CONSUMER))
         for e in live_entries
         if e.get("convId")
     }
@@ -468,14 +480,19 @@ def load_tracked_conversations(
         name = str(entry["name"])
         cid = entry.get("convId")
         proj = entry.get("project")
-        by_name[(acct, name)] = {
+        surface = str(entry.get("surface") or SURFACE_CONSUMER)
+        row: dict[str, Any] = {
             "name": name,
             "acct": acct,
             "convId": cid,
             "project": proj,
-            "url": f"https://gemini.google.com/u/{acct}/app/{cid}" if cid else None,
+            "url": worker_url(surface, acct, cid) if cid else None,
             "source": "headless",
+            "surface": surface,
         }
+        if entry.get("agentId"):
+            row["agentId"] = str(entry["agentId"])
+        by_name[(acct, name)] = row
         if cid:
             seen_cids.add((acct, cid))
 
@@ -525,7 +542,7 @@ def list_free_slots(acct: int | None = None, include_unnamed_idle: bool = True) 
         if not cid:
             out.append({**entry, "freeReason": "no_active_session"})
         elif include_unnamed_idle:
-            c = convs.get(f"{entry['acct']}:{cid}", {})
+            c = convs.get(prefer_state_key(convs, int(entry["acct"]), str(cid)), {})
             if c.get("kind") in (None, "", "DONE_ACKED", "DONE_WAIT", "IDLE", "FREE", "UNKNOWN"):
                 out.append({**entry, "freeReason": f"unnamed_{c.get('kind') or 'idle'}"})
     out.sort(key=lambda x: (int(x["acct"]), str(x["name"])))
@@ -559,8 +576,22 @@ def resolve_target(spec: str, *, include_free: bool = True) -> dict[str, Any]:
     """Resolve a worker name, conversation ID, URL, or ``<acct>:<convId>`` specifier."""
     for it in load_tracked_conversations(include_free=include_free):
         cid = it.get("convId")
-        if it["name"] == spec or (cid and (cid == spec or f"c_{cid}" == spec)):
+        if it["name"] == spec or (cid and (cid == spec or f"c_{cid}" == spec or f"ent:{it['acct']}:{cid}" == spec)):
             return it
+    info = parse_fleet_url(spec)
+    if info.surface == SURFACE_ENTERPRISE and info.task_id:
+        return {
+            "name": f"u{int(info.acct or 0)}_{info.task_id[:6]}",
+            "acct": int(info.acct or 0),
+            "convId": info.task_id,
+            "project": None,
+            "surface": SURFACE_ENTERPRISE,
+            "url": spec,
+        }
+    m_ent = re.match(r"^ent:(\d+):([0-9]+)$", spec)
+    if m_ent:
+        acct, cid = int(m_ent.group(1)), m_ent.group(2)
+        return {"name": f"u{acct}_{cid[:6]}", "acct": acct, "convId": cid, "project": None, "surface": SURFACE_ENTERPRISE}
     m = re.match(r"^(?:https://gemini\.google\.com)?/u/(\d+)/app/([0-9a-f]+)", spec)
     if m:
         acct, cid = int(m.group(1)), m.group(2)
@@ -575,7 +606,6 @@ def resolve_target(spec: str, *, include_free: bool = True) -> dict[str, Any]:
 def mark_acked(acct: int, conv_id: str, resp_id: str, name: str = "", *, actor: str = "cli") -> None:
     """Record a downloaded/acknowledged response ID, log the ack action, and flip the live panel card to ``IDLE``."""
     cid = str(conv_id).replace("c_", "", 1)
-    key = f"{int(acct)}:{cid}"
     ev = make_action_history_entry(
         "acked",
         f"Acknowledged deliverable (respId {resp_id})",
@@ -584,6 +614,7 @@ def mark_acked(acct: int, conv_id: str, resp_id: str, name: str = "", *, actor: 
     )
     with state_lock():
         st = load_state()
+        key = prefer_state_key(st.get("convs"), int(acct), cid)
         st.setdefault("acked", {})[key] = {
             "name": name,
             "respId": resp_id,
@@ -623,7 +654,7 @@ def tag_project_sessions(
             cid = e.get("convId")
             if not cid:
                 continue
-            key = f"{e['acct']}:{cid}"
+            key = prefer_state_key(convs, int(e["acct"]), str(cid))
             c = convs.get(key, {})
             if want_set and e["name"] not in want_set and cid not in want_set:
                 continue
@@ -656,6 +687,8 @@ def sync_from_panel() -> dict[str, Any]:
                     acct: Number(v.acct),
                     convId: v.convId ? String(v.convId).replace(/^c_/, '') : null,
                     project: v.convId && v.project ? String(v.project) : null,
+                    surface: v.surface || null,
+                    agentId: v.agentId || null,
                   }});
                 }}
               }}
@@ -680,6 +713,10 @@ def sync_from_panel() -> dict[str, Any]:
             proj = sanitize_project_name(entry.get("project")) if cid else None
             if (acct, name) not in by_name and (not cid or (acct, cid) not in by_cid):
                 rec = {"name": name, "acct": acct, "convId": cid, "project": proj}
+                if entry.get("surface") in (SURFACE_CONSUMER, SURFACE_ENTERPRISE):
+                    rec["surface"] = entry["surface"]
+                if entry.get("agentId"):
+                    rec["agentId"] = str(entry["agentId"])
                 existing.append(rec)
                 by_name[(acct, name)] = rec
                 if cid:
@@ -733,7 +770,11 @@ def push_state_to_panel(
                 "ackedRespId": None,
             })
             continue
-        key = f"{acct}:{cid}"
+        surface = str((reg or {}).get("surface") or r.get("surface") or SURFACE_CONSUMER)
+        key = state_key(acct, str(cid), surface)
+        if key not in convs and f"{acct}:{cid}" in convs:
+            key = f"{acct}:{cid}"
+            surface = SURFACE_CONSUMER
         persisted = convs.get(key, {})
         ack_entry = acked.get(key)
         ack_rid = ack_entry.get("respId") if isinstance(ack_entry, dict) else (ack_entry if isinstance(ack_entry, str) else None)
@@ -782,6 +823,12 @@ def push_state_to_panel(
             "ackedRespId": ack_rid,
             "history": merged_history,
         })
+        if surface == SURFACE_ENTERPRISE:
+            payload[-1]["surface"] = SURFACE_ENTERPRISE
+            payload[-1]["storageKey"] = key
+            agent_id = str((reg or {}).get("agentId") or r.get("agentId") or persisted.get("agentId") or "")
+            if agent_id:
+                payload[-1]["agentId"] = agent_id
     js = f"""(() => {{
       const sessions = {json.dumps(payload)};
       const opts = {{ forceTarget: {json.dumps(force_target)}, replace: {json.dumps(eff_replace)}, replaceProject: {json.dumps(replace_project)}, liveUpdate: true }};

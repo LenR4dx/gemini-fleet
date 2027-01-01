@@ -65,7 +65,7 @@ command -v colab || uv tool install google-colab-cli   # or: pip install --user 
 ### 2. Enable Safe Chrome Remote Debugging (Never Clone `Default`)
 
 1. In your normal signed-in Chrome, open `chrome://inspect/#remote-debugging` and enable **"Allow remote debugging for this browser instance"**.
-2. Sign all Google AI Ultra accounts into `https://gemini.google.com` (*profile avatar → Add another account*).
+2. Sign all Google AI Ultra accounts into `https://gemini.google.com` (*profile avatar → Add another account*). A Google Workspace Business account that redirects to `enterprise.gemini.google.com` is detected automatically; see [docs/enterprise.md](docs/enterprise.md).
 3. Open `chrome://settings/downloads` and turn **OFF** *"Show downloads when they're done"* so downloads never steal focus.
 4. Attach **once** (click **Allow** in Chrome within 20s, and **never** re-run `--auto-connect` while the session is alive):
    ```bash
@@ -172,7 +172,7 @@ Colab bills continuously per **live VM** whether busy or idle, and Google does n
 
 ## Single-Tab Fleet Control Panel
 
-Replaces Gemini Web's heavy Angular UI inside one `https://gemini.google.com/u/0/app` tab with a pure-DOM, **CSP Trusted-Types-compliant** (`0` `innerHTML`/`outerHTML`/`eval`) dark dashboard:
+Replaces Gemini Web's heavy Angular UI inside one `https://gemini.google.com/u/0/app` tab (or the attached Enterprise tab) with a pure-DOM, **CSP Trusted-Types-compliant** (`0` `innerHTML`/`outerHTML`/`eval`) dark dashboard:
 - **Lane A Account Strip:** Auto-discovers `/u/0/`..`/u/K/` quotas (stopping automatically at the `/u/0/` out-of-range alias), displays 5h & weekly bars (reset countdowns shown when `> 90%`), and provides graceful `- worker` / `+ worker` pool sizing up to `15/account`.
 - **Multi-Resource Strip:** Live cards for `pi · Gemini API Keys`, `pi · 3P Ultra OAuth`, `agy CLI`, and `Colab · High-Mem Compute`, plus a clickable **Setup Gaps** modal with 1-click copy login commands.
 - **Split Worker Views:** **`LLM workers`** (Web UI + `pi·API` + `pi·OAuth` + `agy·CLI`) separated by a clean divider above **`Computational workers`** (Colab VMs, listed last, showing `(off)` at `0.00 CU/hr` when torn down).

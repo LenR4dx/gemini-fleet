@@ -447,7 +447,8 @@ class ResourcesAndColabTests(unittest.TestCase):
             captured_js.append(js)
             return []
 
-        with mock.patch.object(rpc_mod, "ab_eval", side_effect=fake_eval):
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+             mock.patch.object(rpc_mod, "ab_eval", side_effect=fake_eval):
             rpc_mod.backend_quota()
 
         self.assertEqual(len(captured_js), 1)

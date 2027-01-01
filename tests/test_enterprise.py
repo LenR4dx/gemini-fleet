@@ -1,0 +1,489 @@
+"""Offline tests for the Gemini Enterprise surface adapter.
+
+These tests never attach to Chrome and never call a widget RPC. The synthetic
+config id below is not an organization id.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from gemini_fleet import browser
+from gemini_fleet.backend import dispatch as disp
+from gemini_fleet.backend import rpc
+from gemini_fleet.backend import watcher
+from gemini_fleet.enterprise import _scrub, enterprise_quota, public_detect
+from gemini_fleet.surfaces import (
+    hub_rank,
+    is_allowed_origin,
+    is_fleet_url,
+    item_surface,
+    parse_fleet_url,
+    prefer_state_key,
+    state_key,
+    worker_url,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SYN_CID = "00000000-0000-4000-8000-000000000001"
+_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
+_SOURCE_FILES = (
+    "panel/src/15_enterprise.js",
+    "gemini_fleet/enterprise.py",
+    "gemini_fleet/surfaces.py",
+    "docs/enterprise.md",
+    "scripts/connect-wsl-chrome.sh",
+    "gemini_fleet_panel.js",
+)
+
+
+def _node_enterprise(cookie: str, body: str) -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node is not installed")
+    source = (REPO_ROOT / "panel" / "src" / "15_enterprise.js").read_text(encoding="utf-8")
+    function_body = source + "\n; return ZF_ENTERPRISE;"
+    script = """
+const nodeCrypto = require('crypto');
+global.crypto = nodeCrypto.webcrypto;
+globalThis.__ZF_DEBUG_AUTH = true;
+global.document = { cookie: process.env.ZF_COOKIE || '' };
+global.location = {
+  origin: 'https://enterprise.gemini.google.com',
+  pathname: '/cid/' + process.env.ZF_CID,
+};
+global.window = {};
+const api = new Function(process.env.ZF_FN)();
+(async () => {
+""" + body + """
+})().then((out) => {
+  process.stdout.write(JSON.stringify(out));
+}).catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+    env = os.environ.copy()
+    env["ZF_COOKIE"] = cookie
+    env["ZF_CID"] = SYN_CID
+    env["ZF_FN"] = function_body
+    proc = subprocess.run(
+        [node, "-e", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(proc.stderr or proc.stdout)
+    return json.loads(proc.stdout)
+
+
+def _sapisid_part(label: str, cookie: str, ts: int, origin: str) -> str:
+    digest = hashlib.sha1(f"{ts} {cookie} {origin}".encode()).hexdigest()
+    return f"{label} {ts}_{digest}"
+
+
+class SurfaceRoutingTests(unittest.TestCase):
+    def test_parse_enterprise_and_consumer_urls(self) -> None:
+        ent = (
+            "https://enterprise.gemini.google.com/u/2/cid/"
+            f"{SYN_CID}/sessions/1234567?authuser=2"
+        )
+        info = parse_fleet_url(ent)
+        self.assertEqual(info.surface, "enterprise")
+        self.assertEqual(info.acct, 2)
+        self.assertEqual(info.cid, SYN_CID)
+        self.assertEqual(info.task_id, "1234567")
+        self.assertFalse(info.sorry)
+        self.assertTrue(is_fleet_url(ent))
+
+        workforce = f"https://enterprise.gemini.cloud.google/cid/{SYN_CID}"
+        cloud = parse_fleet_url(workforce)
+        self.assertEqual(cloud.surface, "enterprise")
+        self.assertEqual(cloud.acct, 0)
+        self.assertIsNone(cloud.task_id)
+        self.assertTrue(is_allowed_origin(cloud.origin))
+
+        consumer = parse_fleet_url("https://gemini.google.com/u/3/app/abc123")
+        self.assertEqual(consumer.surface, "consumer")
+        self.assertEqual(consumer.acct, 3)
+        self.assertEqual(consumer.task_id, "abc123")
+        self.assertIsNone(consumer.cid)
+
+        self.assertFalse(is_fleet_url("https://enterprise.gemini.google.com/sorry/index"))
+        self.assertFalse(is_fleet_url("https://github.com/example/repo"))
+        self.assertFalse(is_fleet_url("chrome://newtab"))
+        self.assertFalse(is_allowed_origin("https://business.gemini.google"))
+
+    def test_state_keys_do_not_collide_on_authuser_zero(self) -> None:
+        self.assertEqual(state_key(0, "abc123"), "0:abc123")
+        self.assertEqual(state_key(0, "c_abc123", "consumer"), "0:abc123")
+        self.assertEqual(state_key(0, "123456", "enterprise"), "ent:0:123456")
+        convs = {"ent:0:123456": {"kind": "LIVE"}}
+        self.assertEqual(prefer_state_key(convs, 0, "123456"), "ent:0:123456")
+        convs["0:123456"] = {"kind": "LIVE"}
+        self.assertEqual(prefer_state_key(convs, 0, "123456"), "0:123456")
+        self.assertEqual(item_surface({"convId": "abc123"}, "enterprise"), "consumer")
+        self.assertEqual(item_surface({"convId": "123456"}, "enterprise"), "enterprise")
+        self.assertEqual(item_surface({"convId": "123456", "surface": "consumer"}, "enterprise"), "consumer")
+        self.assertEqual(item_surface({}, "enterprise"), "enterprise")
+        self.assertEqual(item_surface({"convId": "123456"}, "consumer"), "consumer")
+        self.assertEqual(
+            worker_url("enterprise", 0, "123456", SYN_CID),
+            f"https://enterprise.gemini.google.com/cid/{SYN_CID}/sessions/123456",
+        )
+        self.assertEqual(
+            worker_url("enterprise", 0, "123456", None),
+            "https://enterprise.gemini.google.com/sessions/123456",
+        )
+        self.assertEqual(
+            worker_url("consumer", 3, "abc123"),
+            "https://gemini.google.com/u/3/app/abc123",
+        )
+
+    def test_hub_rank_prefers_the_attached_surface_on_a_tie(self) -> None:
+        ent = f"https://enterprise.gemini.google.com/cid/{SYN_CID}"
+        task = f"https://enterprise.gemini.google.com/cid/{SYN_CID}/sessions/123456"
+        self.assertEqual(hub_rank("https://github.com/example/repo"), 0)
+        self.assertEqual(hub_rank("https://gemini.google.com/sorry/index"), 0)
+        self.assertEqual(hub_rank("https://enterprise.gemini.google.com/sorry/index"), 0)
+        self.assertEqual(hub_rank("https://gemini.google.com/app/abc123"), 1)
+        self.assertEqual(hub_rank("https://gemini.google.com/u/0/app"), 2)
+        self.assertEqual(hub_rank(task), 1)
+        self.assertEqual(hub_rank(ent), 2)
+        self.assertEqual(hub_rank(ent, title="Gemini Fleet Control Panel"), 4)
+        self.assertEqual(hub_rank(task, keep="live"), 3)
+
+        tabs = [
+            {"targetId": "T_CON", "url": "https://gemini.google.com/u/0/app", "title": "Gemini"},
+            {"targetId": "T_ENT", "url": ent, "title": "Enterprise"},
+            {"targetId": "T_SORRY", "url": "https://enterprise.gemini.google.com/sorry/index", "title": "Sorry"},
+            {"targetId": "T_GH", "url": "https://github.com/example/repo", "title": "GitHub"},
+        ]
+        with mock.patch.object(browser, "ab_tab_list", return_value=tabs), \
+             mock.patch.object(browser, "read_session_target", return_value={"url": ent}):
+            self.assertEqual(browser.find_hub_tab_target("gemini-pool"), "T_ENT")
+        with mock.patch.object(browser, "ab_tab_list", return_value=tabs), \
+             mock.patch.object(browser, "read_session_target", return_value={"url": "https://gemini.google.com/u/0/app"}):
+            self.assertEqual(browser.find_hub_tab_target("gemini-pool"), "T_CON")
+
+    def test_pinned_enterprise_tab_does_not_open_a_consumer_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            session = "gemini-pool"
+            (tmp / f"{session}.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (tmp / f"{session}.sock").write_text("", encoding="utf-8")
+            (tmp / f"{session}.target").write_text(json.dumps({
+                "targetId": "T_ENT",
+                "url": f"https://enterprise.gemini.google.com/cid/{SYN_CID}",
+                "pinned": True,
+            }), encoding="utf-8")
+            with mock.patch.object(browser, "_session_runtime_dirs", return_value=[tmp]), \
+                 mock.patch.object(browser, "ab_tab_list") as listed, \
+                 mock.patch.object(browser.subprocess, "check_call") as opened:
+                tid = browser.ensure_gemini_tab(session, open_if_missing=True, pin=True)
+            self.assertEqual(tid, "T_ENT")
+            listed.assert_not_called()
+            opened.assert_not_called()
+
+    def test_sorry_and_unrelated_tabs_stay_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            session = "gemini-pool"
+            (tmp / f"{session}.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (tmp / f"{session}.sock").write_text("", encoding="utf-8")
+            (tmp / f"{session}.target").write_text(json.dumps({
+                "targetId": "T_SORRY",
+                "url": "https://enterprise.gemini.google.com/sorry/index",
+                "pinned": True,
+            }), encoding="utf-8")
+            with mock.patch.object(browser, "_session_runtime_dirs", return_value=[tmp]), \
+                 mock.patch.object(browser, "ab_tab_list", return_value=[]):
+                with self.assertRaises(browser.BrowserWrongOriginError):
+                    browser.ensure_gemini_tab(session, open_if_missing=False, pin=True)
+        for token in ("tab_gone", "No target", "tab not found", "detached target", "Target closed"):
+            self.assertIn(token, browser._TAB_RECOVERY_TOKENS)
+
+
+class EnterpriseClientTests(unittest.TestCase):
+    def test_authorization_hash_uses_page_origin_and_fake_cookies(self) -> None:
+        ts = 1700000000
+        origin = "https://enterprise.gemini.google.com"
+        primary = "SAPISID=fake-sap; __Secure-1PAPISID=fake-1p; __Secure-3PAPISID=fake-3p"
+        body = """
+  const ts = 1700000000;
+  const header = await api.debugAuthorization(ts);
+  document.cookie = '__Secure-3PAPISID=only3p';
+  const fallback = await api.debugAuthorization(ts);
+  const payload = api.buildTaskPayload({
+    prompt: 'Reply with the single word pong.',
+    title: 'pong',
+    model: '4 Neon',
+    effort: 'high',
+    approvalMode: 'AUTO',
+    parentTaskId: '42',
+  });
+  const ask = api.buildTaskPayload({ prompt: 'x', model: 'auto', approvalMode: 'APPROVAL_MODE_ASK' });
+  const working = api.mapTask({ id: '9001', state: 'WORKING', title: 'pong', agentId: 'rcd9mm0u-1', updateTime: 't' });
+  const failed = api.mapTask({ id: '9002', state: 'FAILED', title: 'x', stateDetail: { reason: 'QUOTA_EXHAUSTED' } });
+  const approval = api.mapTask({ id: '9003', state: 'REQUIRES_ACTION', title: 'y' });
+  const done = api.mapTask({ id: '9004', state: 'COMPLETED', title: 'z' });
+  return { header, fallback, payload, ask, working, failed, approval, done };
+"""
+        out = _node_enterprise(primary, body)
+        expected = " ".join([
+            _sapisid_part("SAPISIDHASH", "fake-sap", ts, origin),
+            _sapisid_part("SAPISID1PHASH", "fake-1p", ts, origin),
+            _sapisid_part("SAPISID3PHASH", "fake-3p", ts, origin),
+        ])
+        self.assertEqual(out["header"], expected)
+        self.assertEqual(
+            out["fallback"],
+            " ".join([
+                _sapisid_part("SAPISIDHASH", "only3p", ts, origin),
+                _sapisid_part("SAPISID3PHASH", "only3p", ts, origin),
+            ]),
+        )
+        spec = out["payload"]["spec"]
+        self.assertEqual(spec["inputs"][0]["content"]["role"], "user")
+        self.assertEqual(spec["inputs"][0]["content"]["content"][0]["text"], "Reply with the single word pong.")
+        self.assertEqual(spec["modelConfig"]["modelSelectionMode"], "USER_SELECTED")
+        self.assertEqual(spec["modelConfig"]["model"], "publishers/google/models/gemini-4-neon")
+        self.assertNotIn("effortLevel", spec["modelConfig"])
+        self.assertEqual(spec["hitlConfig"]["approvalMode"], "AUTO")
+        self.assertEqual(out["ask"]["spec"]["hitlConfig"]["approvalMode"], "ASK")
+        self.assertEqual(out["ask"]["spec"]["modelConfig"]["modelSelectionMode"], "AUTO")
+        self.assertNotIn("model", out["ask"]["spec"]["modelConfig"])
+        self.assertEqual(out["payload"]["labels"]["goog-task-origin"], "gemini-fleet")
+        self.assertEqual(out["payload"]["parentTaskId"], "42")
+        self.assertEqual(out["working"]["panelKind"], "WORKING")
+        self.assertEqual(out["working"]["candState"], [1])
+        self.assertEqual(out["working"]["stepCount"], 1)
+        self.assertFalse(out["working"]["isFailedTurn"])
+        self.assertEqual(out["failed"]["panelKind"], "ERROR")
+        self.assertFalse(out["failed"]["isFailedTurn"])
+        self.assertEqual(out["failed"]["reason"], "QUOTA_EXHAUSTED")
+        self.assertEqual(out["approval"]["panelKind"], "APPROVAL")
+        self.assertTrue(out["approval"]["hasApprovalCard"])
+        self.assertEqual(out["done"]["panelKind"], "IDLE")
+        self.assertEqual(out["done"]["candState"], [2])
+
+    def test_sources_do_not_embed_keys_or_the_synthetic_cid(self) -> None:
+        for rel in _SOURCE_FILES:
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIsNone(_KEY_RE.search(text), rel)
+            self.assertNotIn(SYN_CID, text, rel)
+            self.assertNotIn("172.30.192.1", text, rel)
+        script = REPO_ROOT / "scripts" / "connect-wsl-chrome.sh"
+        self.assertTrue(os.access(script, os.X_OK))
+        bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
+        self.assertIn("scanEnterpriseQuota", bundle)
+        self.assertIn("zf-plan-enterprise", bundle)
+        self.assertIn("Enterprise · server-enforced quota", bundle)
+        self.assertIn("ent:${Number(acct)}:${cid}", bundle)
+
+    def test_scrub_drops_auth_material(self) -> None:
+        cleaned = _scrub({
+            "ok": True,
+            "authorization": "SAPISIDHASH 1700000000_deadbeef",
+            "apiKey": "AIzaFAKEKEYVALUE1234567890",
+            "serverToken": "sekret",
+            "configId": SYN_CID,
+            "note": "prefix AIzaFAKEKEYVALUE1234567890 suffix",
+        })
+        dumped = json.dumps(cleaned)
+        self.assertEqual(cleaned, {"ok": True, "note": "prefix [redacted] suffix"})
+        self.assertNotIn("SAPISIDHASH", dumped)
+        self.assertNotIn("AIza", dumped)
+        self.assertNotIn(SYN_CID, dumped)
+
+    def test_public_detect_drops_org_fields(self) -> None:
+        with mock.patch("gemini_fleet.enterprise.invoke", return_value={
+            "ok": True,
+            "surface": "enterprise",
+            "authuser": 0,
+            "email": "person@example.com",
+            "cid": SYN_CID,
+            "models": ["Gemini Neon"],
+        }):
+            data = public_detect()
+        self.assertEqual(data["surface"], "enterprise")
+        self.assertNotIn("email", data)
+        self.assertNotIn("cid", data)
+        self.assertEqual(data["models"], ["Gemini Neon"])
+
+    def test_enterprise_quota_does_not_emit_consumer_usage_query(self) -> None:
+        captured: list[str] = []
+
+        def fake_eval(js: str, timeout: int = 60, use_stdin: bool = False) -> dict:
+            captured.append(js)
+            return {
+                "ok": True,
+                "surface": "enterprise",
+                "authuser": 0,
+                "reasons": ["QUOTA_EXHAUSTED"],
+                "taskCounts": {"FAILED": 1},
+                "taskCount": 1,
+                "models": ["Gemini Neon"],
+                "projectCount": 2,
+                "email": "person@example.com",
+                "cid": SYN_CID,
+                "apiKey": "AIzaFAKEKEYVALUE1234567890",
+                "authorization": "SAPISIDHASH 1_deadbeef",
+            }
+
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+             mock.patch("gemini_fleet.enterprise.ab_eval", side_effect=fake_eval):
+            rows = rpc.backend_quota()
+            other = enterprise_quota([3])
+        self.assertEqual(len(captured), 2)
+        self.assertNotIn("UsagePageRefetchQuery", captured[0])
+        self.assertNotIn("seenFps", captured[0])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["planLabel"], "Enterprise")
+        self.assertFalse(rows[0]["hasPools"])
+        self.assertFalse(rows[0]["isDasher"])
+        self.assertEqual(rows[0]["quotaMode"], "server-enforced")
+        self.assertEqual(rows[0]["reasons"], ["QUOTA_EXHAUSTED"])
+        dumped = json.dumps(rows)
+        self.assertNotIn("person@example.com", dumped)
+        self.assertNotIn(SYN_CID, dumped)
+        self.assertNotIn("AIza", dumped)
+        self.assertNotIn("SAPISID", dumped)
+        self.assertEqual(other, [])
+
+    def test_scan_keeps_hex_conversations_on_the_consumer_rpc(self) -> None:
+        calls: list[str] = []
+
+        def fake_invoke(method: str, arg: object = None, timeout: int = 45) -> dict:
+            calls.append(method)
+            return {
+                "ok": True,
+                "mapped": {
+                    "panelKind": "WORKING",
+                    "candState": [1],
+                    "stepCount": 1,
+                    "state": "WORKING",
+                    "respTail": "state=WORKING",
+                    "agentId": "rcd9mm0u-1",
+                },
+            }
+
+        def fake_eval(js: str, timeout: int = 60, **_kw: object) -> list[dict]:
+            calls.append("eval")
+            self.assertIn("hNvQHb", js)
+            self.assertIn("abc123", js)
+            self.assertNotIn("123456789", js)
+            return [{"name": "hex", "acct": 0, "convId": "abc123", "status": 200, "stepCount": 1, "steps": []}]
+
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+             mock.patch("gemini_fleet.enterprise.invoke", side_effect=fake_invoke), \
+             mock.patch.object(rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+             mock.patch.object(rpc, "ab_eval", side_effect=fake_eval):
+            rows = rpc.backend_scan([
+                {"name": "ent", "acct": 0, "convId": "123456789"},
+                {"name": "hex", "acct": 0, "convId": "abc123"},
+            ], spacing_ms=100)
+        self.assertEqual(calls, ["getTask", "eval"])
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(by_name["ent"]["surface"], "enterprise")
+        self.assertEqual(by_name["hex"]["convId"], "abc123")
+
+    def test_new_worker_skips_the_consumer_pacer(self) -> None:
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="enterprise"), \
+             mock.patch("gemini_fleet.enterprise.enterprise_new_worker", return_value={"ok": True, "name": "w1", "convId": "99"}) as created, \
+             mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+             mock.patch.object(disp, "load_sessions_raw", return_value=[]), \
+             mock.patch.object(disp, "reserve_webui_launch_slot") as paced:
+            out = disp.backend_new_worker(0, "Reply with the single word pong.", name="w1")
+            with self.assertRaises(RuntimeError) as ctx:
+                disp.backend_new_worker(0, "hi", attachments=["notes.md"])
+        self.assertTrue(out["ok"])
+        self.assertEqual(created.call_count, 1)
+        paced.assert_not_called()
+        self.assertIn("ENTERPRISE_UPLOAD_UNSUPPORTED", str(ctx.exception))
+
+    def test_consumer_new_worker_still_reserves_a_launch_slot(self) -> None:
+        def stop_after_reserve(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("PACER_REACHED")
+
+        with mock.patch("gemini_fleet.enterprise.current_surface", return_value="consumer"), \
+             mock.patch.object(disp, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+             mock.patch.object(disp, "load_sessions_raw", return_value=[]), \
+             mock.patch.object(disp, "reserve_webui_launch_slot", side_effect=stop_after_reserve) as paced:
+            with self.assertRaises(RuntimeError) as ctx:
+                disp.backend_new_worker(0, "hello", name="w1")
+        self.assertIn("PACER_REACHED", str(ctx.exception))
+        paced.assert_called_once()
+
+    def test_watcher_acks_terminal_enterprise_tasks(self) -> None:
+        box: dict = {"convs": {}, "acked": {}}
+
+        def load() -> dict:
+            return box
+
+        saved: dict = {}
+
+        def save(st: dict) -> None:
+            saved["st"] = st
+
+        scan = [{
+            "name": "w",
+            "acct": 0,
+            "convId": "123456",
+            "surface": "enterprise",
+            "state": "COMPLETED",
+            "agentId": "rcd9mm0u-9",
+            "candState": [2],
+            "stepCount": 0,
+            "respId": "t1",
+            "respTail": "state=COMPLETED",
+            "respLen": 16,
+            "promptHead": "pong",
+            "hasApprovalCard": False,
+            "isFailedTurn": False,
+        }]
+        with mock.patch.object(watcher, "load_state", side_effect=load), \
+             mock.patch.object(watcher, "save_state", side_effect=save), \
+             mock.patch.object(watcher, "load_sessions_raw", return_value=[]):
+            rows = watcher.classify_and_update_state(scan)
+        self.assertEqual(rows[0]["kind"], "DONE_ACKED")
+        record = saved["st"]["convs"]["ent:0:123456"]
+        self.assertEqual(record["kind"], "DONE_ACKED")
+        self.assertEqual(record["surface"], "enterprise")
+        self.assertEqual(record["agentId"], "rcd9mm0u-9")
+        self.assertNotIn("0:123456", saved["st"]["convs"])
+
+        box["convs"].clear()
+        scan[0]["state"] = "FAILED"
+        scan[0]["respId"] = "t2"
+        with mock.patch.object(watcher, "load_state", side_effect=load), \
+             mock.patch.object(watcher, "save_state", side_effect=save), \
+             mock.patch.object(watcher, "load_sessions_raw", return_value=[]):
+            failed = watcher.classify_and_update_state(scan)
+        self.assertEqual(failed[0]["kind"], "ERROR")
+        self.assertEqual(saved["st"]["convs"]["ent:0:123456"]["errStreak"], 0)
+
+        box["convs"].clear()
+        scan[0]["state"] = "REQUIRES_ACTION"
+        scan[0]["respId"] = "t3"
+        scan[0]["hasApprovalCard"] = True
+        with mock.patch.object(watcher, "load_state", side_effect=load), \
+             mock.patch.object(watcher, "save_state", side_effect=save), \
+             mock.patch.object(watcher, "load_sessions_raw", return_value=[]):
+            waiting = watcher.classify_and_update_state(scan)
+        self.assertEqual(waiting[0]["kind"], "DONE_APPROVAL")
+
+
+if __name__ == "__main__":
+    unittest.main()

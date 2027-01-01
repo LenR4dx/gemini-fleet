@@ -497,7 +497,7 @@ def _compute_setup_gaps(
             ),
             "command": (
                 "Open https://gemini.google.com in your attached Chrome window -> click profile avatar -> "
-                "Add another account for each missing Ultra login, then re-run: "
+                "Add another account for each missing Ultra login. Workspace Business redirects to enterprise.gemini.google.com; stay on that tab. Then re-run: "
                 f"python3 {REPO_ROOT / 'gemini_backend.py'} quota"
             ),
         })

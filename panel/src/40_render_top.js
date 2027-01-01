@@ -302,8 +302,10 @@
       const freeCnt = list.filter((s) => !s.convId || s.kind === 'FREE').length;
       const drainingCnt = list.filter((s) => s.draining).length;
       const target = ensureTargetWorkers(a.acct);
-      const planCls =
-        a.planLabel === 'AI Ultra' ? 'zf-plan-ultra' : a.planLabel === 'AI Pro' ? 'zf-plan-pro' : 'zf-plan-other';
+      const enterprise = a.surface === 'enterprise' || a.planLabel === 'Enterprise';
+      const planCls = enterprise
+        ? 'zf-plan-enterprise'
+        : a.planLabel === 'AI Ultra' ? 'zf-plan-ultra' : a.planLabel === 'AI Pro' ? 'zf-plan-pro' : 'zf-plan-other';
 
       const countNode = el(
         'span',
@@ -321,12 +323,14 @@
           el(
             'div',
             { className: 'zf-acct-left', title: a.email || `u/${a.acct}` },
-            el('span', { className: 'zf-acct-id', text: `u/${a.acct}` }),
+            el('span', { className: 'zf-acct-id', text: enterprise ? `Enterprise u/${a.acct}` : `u/${a.acct}` }),
             a.email ? el('span', { className: 'zf-acct-email', text: a.email.split('@')[0] }) : null
           ),
           el('span', { className: `zf-plan-badge ${planCls}`, text: a.planLabel })
         ),
-        a.hasPools
+        enterprise
+          ? el('div', { style: { fontSize: '10.5px', color: '#fbbf24' }, text: a.quotaNote || 'Enterprise · server-enforced quota' })
+          : a.hasPools
           ? el(
               'div',
               { className: 'zf-quota-pair' },
