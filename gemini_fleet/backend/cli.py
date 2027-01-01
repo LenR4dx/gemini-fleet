@@ -181,6 +181,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nw.add_argument("--approval", default=None, choices=["ASK", "AUTO", "ALWAYS_APPROVE"], help="Enterprise approval mode. Consumer ignores this. Default ASK.")
 
     sub.add_parser("surface", help="Detect whether the attached tab is Consumer or Enterprise. Output is redacted.")
+    sub.add_parser("accounts", help="Discover stable account identities in the existing browser tabs.")
+    sp_iq = sub.add_parser("identity-quota", help="Read quota diagnostics per stable account identity.")
+    sp_iq.add_argument("account_keys", nargs="*", help="Stable account keys; omit to query all discovered accounts")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agent cooperative via --project <projName>).")
     sp_w.add_argument("--project", default=argparse.SUPPRESS)
@@ -346,10 +349,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(tag_project_sessions(args.project_name, targets=args.targets or None, all_untagged=args.all_untagged, active_only=not args.include_idle), indent=2))
         return 0
     if args.cmd == "list-convs":
-        print(json.dumps(backend_list_convs(args.acct, args.limit), indent=2))
+        from ..identities import IDENTITIES_FILE
+        if IDENTITIES_FILE.exists():
+            from ..account_tasks import list_slot_convs
+            result = list_slot_convs(args.acct, args.limit)
+        else:
+            result = backend_list_convs(args.acct, args.limit)
+        print(json.dumps(result, indent=2))
         return 0
     if args.cmd == "quota":
-        print(json.dumps(backend_quota(args.accts or None), indent=2))
+        from ..identities import IDENTITIES_FILE
+        if IDENTITIES_FILE.exists():
+            from ..account_quota import identity_quotas, select_slot_quotas
+            result = select_slot_quotas(identity_quotas(), args.accts or None)
+        else:
+            result = backend_quota(args.accts or None)
+        print(json.dumps(result, indent=2))
         return 0
     if args.cmd == "upload":
         print(json.dumps(backend_upload_attachment(args.acct, args.file_path, use_cache=not args.no_cache), indent=2))
@@ -430,6 +445,16 @@ def main(argv: list[str] | None = None) -> int:
         from ..enterprise import public_detect
 
         print(json.dumps(public_detect(), indent=2))
+        return 0
+    if args.cmd == "accounts":
+        from ..identities import refresh_identity_inventory
+
+        print(json.dumps(refresh_identity_inventory(), indent=2))
+        return 0
+    if args.cmd == "identity-quota":
+        from ..account_quota import identity_quotas
+
+        print(json.dumps(identity_quotas(args.account_keys), indent=2))
         return 0
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))

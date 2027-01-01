@@ -2,7 +2,9 @@
 
 # Development status for heterogeneous accounts
 
-Mixed Consumer and Enterprise routing and stable account identity are not yet verified. Do not use mixed-account mutations until those safeguards are complete. Subscription, model access, concurrency, quotas and compute capacity vary by account; the historical Ultra-oriented figures below are not guarantees.
+Mixed Consumer and Enterprise mutations are not yet routed by stable identity. Do not use mixed-account mutations until those safeguards are complete. Subscription, model access, concurrency, quotas and compute capacity vary by account; the historical Ultra-oriented figures below are not guarantees.
+
+`python3 gemini_backend.py accounts` discovers identities in already-open authenticated Gemini tabs without switching them. It stores salted identity digests locally, without emails or organization IDs. When this registry exists, `quota` and `list-convs` use identity-bound targets and reject ambiguous slots. These read-only paths recheck the live authenticated identity; task creation and other mutations have not yet migrated to this transport.
 
 Resource lanes are independent. Use `python3 fleet_resources.py lane` to inspect settings and `python3 fleet_resources.py lane pi-oauth disable` or `python3 fleet_resources.py lane pi-api-key disable` to persistently disable optional lanes. AGY does not require Pi or an API key. The Colab reaper only stops sessions recorded as Fleet-provisioned; older sessions without an ownership record are preserved. Enterprise requests default to `ASK`, and the watcher does not automatically approve Enterprise requests.
 
