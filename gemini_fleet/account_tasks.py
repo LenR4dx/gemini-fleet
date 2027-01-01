@@ -42,7 +42,7 @@ def account_for_slot(accounts: list[dict[str, Any]], slot: int) -> dict[str, Any
     return matches[0]
 
 
-def identity_list_convs(account: dict[str, Any], limit: int = 20) -> dict[str, Any]:
+def identity_list_convs(account: dict[str, Any], limit: int = 20, *, targets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     limit = max(1, min(200, int(limit)))
     slot = account.get("fleetSlot")
     key = account["accountKey"]
@@ -50,7 +50,7 @@ def identity_list_convs(account: dict[str, Any], limit: int = 20) -> dict[str, A
     if surface == "enterprise":
         source = _JS_PATH.read_text(encoding="utf-8")
         expression = "(async () => {\n" + source + f"\nreturn await ZF_ENTERPRISE.listTasks({{pageSize:{min(50, limit)},limit:{limit}}});\n}})()"
-        raw = scoped_eval(key, expression, timeout=60)
+        raw = scoped_eval(key, expression, timeout=60, targets=targets)
         if not isinstance(raw, dict):
             return {"ok": False, "acct": slot, "surface": surface, "error": "invalid_task_response", "convs": []}
         tasks = _scrub(raw.get("tasks") or [])
@@ -92,7 +92,7 @@ def identity_list_convs(account: dict[str, Any], limit: int = 20) -> dict[str, A
     tsSec: Array.isArray(c?.[5]) ? c[5][0] : null, lastCand: c?.[21] || null, isAgentChat: false}}));
   return {{ok: r.status === 200, status: r.status, source: 'MaZiqc', authuserIndex: acct, convs, count: convs.length}};
 }})()'''
-    raw = scoped_eval(key, expression, timeout=60)
+    raw = scoped_eval(key, expression, timeout=60, targets=targets)
     if not isinstance(raw, dict):
         return {"ok": False, "acct": slot, "surface": surface, "error": "invalid_task_response", "convs": []}
     return {**raw, "acct": slot, "surface": surface, "accountKey": key}
@@ -100,15 +100,26 @@ def identity_list_convs(account: dict[str, Any], limit: int = 20) -> dict[str, A
 
 def list_slot_convs(slot: int, limit: int = 20) -> dict[str, Any]:
     try:
-        account = account_for_slot(refresh_identity_inventory()["accounts"], int(slot))
-        return identity_list_convs(account, limit)
+        inventory = refresh_identity_inventory(include_targets=True)
+        account = account_for_slot(inventory["accounts"], int(slot))
+        return identity_list_convs(account, limit, targets=inventory.get("_targets"))
     except RuntimeError as exc:
         return {"ok": False, "acct": int(slot), "error": str(exc), "convs": []}
 
 
 def identity_scan(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Poll identity-bound workers; consumer responses are returned in full."""
+    from .identities import identity_target_snapshot
+
     rows = []
+    targets = None
+    bound = [item for item in items if item.get("accountKey") and item.get("convId")]
+    if len(bound) > 1:
+        try:
+            targets = identity_target_snapshot()
+        except RuntimeError as exc:
+            return [{**{k: item.get(k) for k in ("name", "acct", "convId", "project", "surface", "accountKey")},
+                     "status": 0, "err": str(exc)} for item in items]
     for item in items:
         base = {k: item.get(k) for k in ("name", "acct", "convId", "project", "surface", "accountKey")}
         key, task_id, surface = item.get("accountKey"), str(item.get("convId") or ""), item.get("surface")
@@ -142,7 +153,7 @@ def identity_scan(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     isFailedTurn:/responseFailed|something\\s+went\\s+wrong|try\\s+again\\s+later|resource\\s+has\\s+been\\s+exhausted/i.test(rawTurn)}};
 }})()'''
         try:
-            raw = scoped_eval(str(key), expression, timeout=60)
+            raw = scoped_eval(str(key), expression, timeout=60, targets=targets)
         except RuntimeError as exc:
             rows.append({**base, "status": 0, "err": str(exc)})
             continue
@@ -397,7 +408,7 @@ def identity_release(targets: list[dict[str, Any]], *, project: str | None = Non
                 remote_error = str((remote or {}).get("error") or "remote_delete_failed") if isinstance(remote, dict) else "remote_delete_failed"
                 status = (remote or {}).get("status") if isinstance(remote, dict) else None
                 if "PERMISSION_DENIED" not in remote_error.upper() and status != 403:
-                    results.append({**base, "ok": False, "error": remote_error, "remoteDeleted": False})
+                    results.append({**base, "ok": False, "error": remote_error, "remoteDeleted": None})
                     continue
         with state_lock():
             entries = load_sessions_raw()

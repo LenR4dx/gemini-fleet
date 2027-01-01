@@ -188,6 +188,9 @@
     topbarEl.appendChild(
       el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Gemini Fleet' }))
     );
+    if (state.identityMode) {
+      topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#fbbf24' }, text: 'Read-only · use Fleet CLI for actions' }));
+    }
 
     const pills = el('div', { className: 'zf-pills' });
     const pillSpecs = [
@@ -262,7 +265,7 @@
     const width = Math.min(100, Math.max(0, pct * 100));
     const fillCls = width >= 90 ? 'zf-bar-high' : width >= 60 ? 'zf-bar-mid' : 'zf-bar-low';
     // Only show reset countdown if usage > 90%
-    const showReset = pct > 0.9 && pool?.windowRefreshesAt;
+    const showReset = (state.identityMode || pct > 0.9) && pool?.windowRefreshesAt;
     const resetStr = showReset ? ` ↻${fmtReset(pool.windowRefreshesAt)}` : '';
     return el(
       'div',
@@ -337,12 +340,15 @@
               renderCompactQuotaCol('5h', a.pools?.GXU_FIVE_HOURLY),
               renderCompactQuotaCol('Wk', a.pools?.GXU_WEEKLY)
             )
-          : el('div', { style: { fontSize: '10.5px', color: '#64748b' }, text: a.isDasher ? 'Workspace (no Ultra pool)' : 'No quota pool' }),
+          : el('div', { style: { fontSize: '10.5px', color: '#64748b' }, text: state.identityMode ? (a.err || 'Quota unknown') : (a.isDasher ? 'Workspace (no Ultra pool)' : 'No quota pool') }),
+        state.identityMode && a.pools?.BOUNDED_CAP_DAILY
+          ? el('div', { style: { fontSize: '10.5px', color: '#94a3b8' }, text: `Daily credits: ${a.pools.BOUNDED_CAP_DAILY.remainingCredits ?? '?'}` })
+          : null,
         el(
           'div',
           { className: 'zf-acct-row3' },
           countNode,
-          !a.isDasher
+          !a.isDasher && !state.identityMode
             ? el(
                 'div',
                 { className: 'zf-wbtns' },

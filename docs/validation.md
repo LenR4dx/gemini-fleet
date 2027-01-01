@@ -1,0 +1,36 @@
+# Heterogeneous environment validation
+
+This is a dated-in-context snapshot, not a guarantee of subscription entitlements or future quota. All remote tests used a dedicated test project and harmless prompts. Account identifiers, organization configuration, private task content, and credentials are deliberately omitted.
+
+| Resource | Evidence | Remaining uncertainty |
+| :--- | :--- | :--- |
+| Web 0, Enterprise | Identity and organization-bound target discovered; Neon task created; successor parent confirmed; rendered response matched the test marker; a running task was cancelled and confirmed `CANCELLED`. Remote deletion returned `PERMISSION_DENIED`; local release reported `remoteDeleted: false`. | Remaining quota, full long-response completeness, artifacts, and organization-specific tools remain unknown. |
+| Web 1, Consumer, user-reported Pro | Identity-bound Neon task created; requested extended thinking verified; full returned text matched the test marker; a follow-up returned the prior marker. The test conversation was remotely deleted and locally released. | Plan and capabilities must not be inferred solely from tier codes. |
+| Web 2, Consumer, user-reported restricted plan | Identity-bound Hydrogen task created; requested thinking level verified; returned text matched the test marker. The test conversation was remotely deleted and locally released. | Exact subscription and additional models remain unverified. |
+| AGY profiles 0–2 | Three authenticated, distinct identities. Harmless CLI tasks succeeded on profiles 0 and 2; profile 1 reported quota exhausted during the test. | Cancellation, recovery, and full concurrent AGY workflow remain to be validated. |
+| Colab | One ADC profile; live identity and a balance of 363.11 CU were observed. | Runtime availability, CPU/GPU execution, shutdown, and reaper behavior have not been validated live. No runtime was started for this check. |
+| Pi OAuth / Gemini API | Both lanes disabled in the local configuration. | Optional integration remains unvalidated for this environment. |
+
+The browser reconnected after the host restart through the existing authenticated Chrome profile using loopback CDP in WSL mirrored networking. The three account identities were rediscovered with their original local slots. This demonstrates one reconnection; it does not establish exhaustive recovery or prove zero regressions.
+
+Reproducible read-only checks:
+
+```bash
+python3 gemini_backend.py accounts
+python3 gemini_backend.py quota 0 1 2
+python3 gemini_backend.py list-convs 0 --limit 2
+python3 gemini_backend.py list-convs 1 --limit 2
+python3 gemini_backend.py list-convs 2 --limit 2
+python3 gemini_backend.py pending-creations
+python3 fleet_resources.py lane
+python3 gemini_panel.py sync-dashboard
+python3 -m unittest discover -s tests
+python3 panel/build.py --check
+python3 -m compileall -q gemini_fleet tests
+```
+
+The `accounts`, quota, and listing commands require the pre-attached authenticated browser. `result <worker>` is an explicit read operation; Enterprise uses a temporary background task tab and reports completeness as unknown. Remote creation, follow-ups, cancellation, and deletion change account state or consume quota and should be run only as intentional tests. Do not blindly retry unresolved submissions.
+
+The identity-bound dashboard accepts a local snapshot across browser origins. An observed manual synchronization displayed three accounts, with no bound workers; six legacy rows without matching identity bindings were omitted. This is a read-only view: use the identity-bound CLI for actions and run `sync-dashboard` again to refresh it. Automatic synchronization and dashboard management actions are not yet implemented.
+
+Known gaps include complete long Enterprise results and artifacts, Consumer approval and uploads on the identity-bound path, automatic reconciliation after ambiguous outcomes, plan-aware capacity scheduling, and end-to-end live tests of all recovery paths. The identity watcher currently monitors without legacy automatic approval, retry, failover, or cleanup. Existing unbound workers require a separate safe migration; Fleet does not silently attach them to an identity.

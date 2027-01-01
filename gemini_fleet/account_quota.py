@@ -34,7 +34,7 @@ _CONSUMER_QUOTA = r'''(async () => {
 
 def identity_quotas(account_keys: list[str] | None = None) -> list[dict[str, Any]]:
     """Query selected identities independently, keeping unknowns explicit."""
-    inventory = refresh_identity_inventory()
+    inventory = refresh_identity_inventory(include_targets=True)
     requested = set(account_keys or [])
     accounts = inventory["accounts"]
     known = {item["accountKey"] for item in accounts}
@@ -54,7 +54,8 @@ def identity_quotas(account_keys: list[str] | None = None) -> list[dict[str, Any
             results.append({**row, "ok": False, "error": "account_target_unavailable"})
             continue
         try:
-            data = scoped_eval(key, enterprise_expr if account["surface"] == "enterprise" else _CONSUMER_QUOTA, timeout=90)
+            data = scoped_eval(key, enterprise_expr if account["surface"] == "enterprise" else _CONSUMER_QUOTA,
+                               timeout=90, targets=inventory.get("_targets"))
         except RuntimeError as exc:
             results.append({**row, "ok": False, "error": str(exc)})
             continue

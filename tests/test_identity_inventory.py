@@ -94,6 +94,19 @@ class IdentityInventoryTests(unittest.TestCase):
         self.assertEqual(row["err"], "account_identity_unbound")
         evaluate.assert_not_called()
 
+    def test_mixed_scan_uses_one_target_snapshot_but_checks_each_identity(self) -> None:
+        from gemini_fleet import account_tasks
+        snapshot = [target("a", 1, "tab-a"), target("b", 2, "tab-b")]
+        items = [{"accountKey": "a" * 64, "surface": "consumer", "acct": 1, "name": "a", "convId": "abc"},
+                 {"accountKey": "b" * 64, "surface": "consumer", "acct": 2, "name": "b", "convId": "def"}]
+        with mock.patch.object(identities, "identity_target_snapshot", return_value=snapshot) as discover, \
+             mock.patch.object(account_tasks, "scoped_eval", return_value={"status": 200, "respFull": "ok"}) as evaluate:
+            rows = account_tasks.identity_scan(items)
+        discover.assert_called_once()
+        self.assertEqual([c.args[0] for c in evaluate.call_args_list], ["a" * 64, "b" * 64])
+        self.assertTrue(all(c.kwargs["targets"] is snapshot for c in evaluate.call_args_list))
+        self.assertEqual([r["acct"] for r in rows], [1, 2])
+
     def test_enterprise_result_reports_rendered_text_without_claiming_completeness(self) -> None:
         from gemini_fleet import account_tasks
         key = "a" * 64

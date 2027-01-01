@@ -34,8 +34,10 @@ The account strip shows an Enterprise chip and the note "Enterprise · server-en
 
 ## WSL2
 
-`scripts/connect-wsl-chrome.sh` reads the Windows host from `/etc/resolv.conf` and prints an `agent-browser --cdp` command. It does not attach. Set `GEMINI_CDP_URL` when the host is not that nameserver. A typical portproxy forwards the WSL-visible port to Chrome's localhost debugging port on Windows. Confirm the Allow prompt once, then keep using `--session gemini-pool`.
+`scripts/connect-wsl-chrome.sh` prints an `agent-browser --cdp` command; it does not attach or restart Chrome. It checks Windows Chrome on `http://127.0.0.1:9333` for mirrored WSL networking, then falls back to the nameserver and portproxy. Set `GEMINI_CDP_URL` for a different endpoint. Confirm any browser prompt once, then keep using `--session gemini-pool`.
 
 ## Limits
 
 After `python3 gemini_backend.py accounts` creates the local identity registry, newly bound workers use identity-bound browser targets for task operations. Older workers without an identity binding are not routed automatically. Task follow-up is a new task with `parentTaskId`, not a BardChatUi turn; Fleet retargets the local worker only when the server confirms its parent. An unverified successor remains remote and is flagged for reconciliation. The watcher reports terminal states as unknown until the result is validated. `python3 gemini_backend.py result <worker>` reads the rendered agent response in a temporary background tab and reports completeness as unknown; long responses and artifacts need further validation. File upload is unsupported. Historical task failure reasons are diagnostics, not authoritative current quota. `widgetDeleteTask` can be forbidden for a Business role even when cancel is allowed. Model lists marked `modelsVerified: false` are fallback hints, not evidence of entitlement.
+
+With an identity registry, inject the panel in a dedicated Gemini tab and run `python3 gemini_panel.py sync-dashboard` to send a fresh account, worker and resource snapshot to that tab. The view is read-only and does not automatically refresh; use the identity-bound CLI to manage workers, then synchronize again. Legacy rows without a matching identity are omitted rather than attributed by mutable account index.

@@ -47,6 +47,8 @@
     syncCh.onmessage = (ev) => {
       const m = ev?.data;
       if (!m || typeof m !== 'object' || state.destroyed) return;
+      // Legacy origin-local broadcasts do not carry a verified account identity.
+      if (state.identityMode) return;
       if (m.type === 'ACK') {
         if (m.historyEvent && m.convId) {
           const ackKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
@@ -166,6 +168,7 @@
   window.__ZED_FLEET_PANEL__ = {
     version: '2.0.0',
     getState: () => ({
+      identityMode: state.identityMode,
       accounts: state.accounts,
       sessionCount: Object.keys(state.sessions).length,
       counts: countKinds(),
@@ -433,6 +436,41 @@
       persistState();
       renderAll();
       return { added, total: Object.keys(state.sessions).length };
+    },
+    applyIdentitySnapshot: (snapshot) => {
+      if (!state.identityMode || !snapshot || !Array.isArray(snapshot.accounts) || !Array.isArray(snapshot.sessions)) {
+        return {ok:false, error:'identity_snapshot_invalid'};
+      }
+      if (snapshot.sessions.length) {
+        window.__ZED_FLEET_PANEL__.seedSessions(snapshot.sessions, {replace:true, forceTarget:true, liveUpdate:true});
+      } else {
+        state.sessions = {};
+      }
+      const counts = {};
+      for (const row of snapshot.accounts) {
+        if (Number.isInteger(row.acct) && row.acct >= 0) counts[row.acct] = (counts[row.acct] || 0) + 1;
+      }
+      state.accounts = {};
+      for (const row of snapshot.accounts) {
+        const acct = row.acct;
+        if (!Number.isInteger(acct) || acct < 0 || counts[acct] !== 1) continue;
+        const pools = {};
+        for (const p of Array.isArray(row.pools) ? row.pools : []) {
+          if (p?.poolType) pools[p.poolType] = {percentageUsed:p.percentageUsed, remainingCredits:p.remainingCredits,
+            windowRefreshesAt:p.gxu?.windowRefreshesAt || null};
+        }
+        const enterprise = row.surface === 'enterprise';
+        state.accounts[acct] = {acct, surface:row.surface, accountKey:row.accountKey || null,
+          planLabel:enterprise ? 'Enterprise' : (row.subscriptionTier ? `${row.subscriptionTier} · plan unknown` : 'Unknown'),
+          tier:row.subscriptionTier || null, isDasher:false, hasPools:Object.keys(pools).length > 0, pools,
+          quotaNote:enterprise ? 'Remaining quota unknown' : '', targetWorkers:acctSessions(acct).length,
+          lastQuotaTs:Date.now(), err:row.ok ? null : (row.error || 'unavailable')};
+      }
+      if (snapshot.resources && typeof snapshot.resources === 'object') state.resources = snapshot.resources;
+      state.lastQuotaPollTs = Date.now();
+      persistState(); renderAll();
+      return {ok:true, accounts:Object.keys(state.accounts).length, sessions:Object.keys(state.sessions).length,
+        ambiguousSlots:Object.values(counts).filter(n => n > 1).length};
     },
     updateResources: (resObj) => {
       if (resObj && typeof resObj === 'object') {

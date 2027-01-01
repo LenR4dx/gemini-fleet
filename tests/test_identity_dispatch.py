@@ -94,6 +94,16 @@ class IdentityDispatchTests(unittest.TestCase):
         self.assertEqual(result["error"], "account_identity_unbound")
         evaluate.assert_not_called()
 
+    def test_unconfirmed_remote_delete_preserves_local_worker(self) -> None:
+        account_dispatch._register_created(self.account, "worker", "abc123", "", "test", "Neon", "high", "demo", None)
+        target = state.load_tracked_conversations()[0]
+        with mock.patch.object(account_tasks, "identity_scan", return_value=[{"candState": [2]}]), \
+             mock.patch.object(account_tasks, "scoped_eval", return_value={"ok": False, "status": 200}):
+            result = account_tasks.identity_release([target], project="demo")[0]
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["remoteDeleted"])
+        self.assertEqual(state.load_sessions_raw()[0]["convId"], "abc123")
+
     def test_download_rejects_spoofed_host_without_fetch(self) -> None:
         target = {"name": "w", "acct": 1, "surface": "consumer", "convId": "abc", "accountKey": "a" * 64}
         with mock.patch.object(account_tasks, "identity_scan", return_value=[{"dlUrls": ["https://contribution.usercontent.google.com.evil.example/download"]}]), \

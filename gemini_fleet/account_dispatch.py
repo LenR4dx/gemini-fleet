@@ -188,7 +188,8 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
     _ = force  # Cannot override an active name or an ambiguous prior creation.
     project = sanitize_project_name(project) or extract_project_from_text(prompt)
     prompt = ensure_project_header(prompt, project)
-    account = account_for_slot(refresh_identity_inventory()["accounts"], int(slot))
+    inventory = refresh_identity_inventory(include_targets=True)
+    account = account_for_slot(inventory["accounts"], int(slot))
     worker_name = name or f"u{int(slot)}_{uuid.uuid4().hex[:10]}"
     use_model, use_effort = model or DEFAULT_MODEL, effort or DEFAULT_EFFORT
     operation_id = _begin_creation(account, worker_name, project, lease_token)
@@ -217,7 +218,7 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
             options = {"prompt": prompt, "title": prompt[:80] or "Fleet task", "model": use_model,
                        "effort": use_effort, "approvalMode": approval or "ASK"}
             expression = "(async () => {\n" + source + "\nreturn await ZF_ENTERPRISE.createTask(" + json.dumps(options) + ");\n})()"
-        result = scoped_eval(account["accountKey"], expression, timeout=90)
+        result = scoped_eval(account["accountKey"], expression, timeout=90, targets=inventory.get("_targets"))
         send = result.get("send") if account["surface"] == "consumer" and isinstance(result, dict) else result
         verify = result.get("verify") if account["surface"] == "consumer" and isinstance(result, dict) else None
         task_id = str((send or {}).get("convId") or (send or {}).get("taskId") or "") if isinstance(send, dict) else ""

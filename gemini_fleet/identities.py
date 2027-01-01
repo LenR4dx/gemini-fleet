@@ -58,7 +58,7 @@ def collect_targets(salt: str, *, session: str = BROWSER_SESSION) -> list[dict[s
     return targets
 
 
-def refresh_identity_inventory(*, session: str = BROWSER_SESSION) -> dict[str, Any]:
+def refresh_identity_inventory(*, session: str = BROWSER_SESSION, include_targets: bool = False) -> dict[str, Any]:
     """Enroll discovered stable identities; keep old identities when their tabs disappear."""
     with FileLock(IDENTITIES_FILE.with_suffix(".lock")):
         old = read_json(IDENTITIES_FILE, None)
@@ -98,11 +98,14 @@ def refresh_identity_inventory(*, session: str = BROWSER_SESSION) -> dict[str, A
             if observed:
                 entry["indexes"] = observed
         atomic_write_json(IDENTITIES_FILE, old)
-        return {"ok": True, "accounts": [
+        result = {"ok": True, "accounts": [
             {"accountKey": key, "surface": item["surface"], "fleetSlot": item.get("fleetSlot"), "indexes": item.get("indexes", []),
              "status": "DISCOVERED" if item.get("visible") else "UNKNOWN"}
             for key, item in sorted(accounts.items())
         ]}
+        if include_targets:
+            result["_targets"] = targets
+        return result
 
 
 def resolve_account_target(account_key: str, targets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -115,7 +118,16 @@ def resolve_account_target(account_key: str, targets: list[dict[str, Any]]) -> d
     return sorted(matches, key=lambda t: t["targetId"])[0]
 
 
-def scoped_eval(account_key: str, expression: str, *, session: str = BROWSER_SESSION, timeout: int = 60) -> Any:
+def identity_target_snapshot(*, session: str = BROWSER_SESSION) -> list[dict[str, Any]]:
+    registry = read_json(IDENTITIES_FILE, None)
+    salt = registry.get("salt") if isinstance(registry, dict) else None
+    if not isinstance(salt, str) or len(salt) != 64 or any(c not in "0123456789abcdef" for c in salt):
+        raise RuntimeError("identity_registry_unavailable")
+    return collect_targets(salt, session=session)
+
+
+def scoped_eval(account_key: str, expression: str, *, session: str = BROWSER_SESSION, timeout: int = 60,
+                targets: list[dict[str, Any]] | None = None) -> Any:
     """Evaluate an expression on the current tab for an enrolled identity.
 
     The page verifies identity immediately before the expression runs. Expressions may
@@ -130,7 +142,7 @@ def scoped_eval(account_key: str, expression: str, *, session: str = BROWSER_SES
     if (not isinstance(salt, str) or len(salt) != 64 or any(c not in "0123456789abcdef" for c in salt)
             or not isinstance(entry, dict) or entry.get("surface") not in ("consumer", "enterprise")):
         raise RuntimeError("account_identity_unavailable")
-    target = resolve_account_target(account_key, collect_targets(salt, session=session))
+    target = resolve_account_target(account_key, targets if targets is not None else collect_targets(salt, session=session))
     if target["surface"] != entry["surface"]:
         raise RuntimeError("account_identity_mismatch")
     payload = {"cdpUrl": _attached_cdp_url(session), "salt": salt, "targetId": target["targetId"],

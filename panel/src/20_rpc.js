@@ -252,6 +252,7 @@
   }
 
   async function scanAllQuotas(maxProbe = 15) {
+    if (state.identityMode) return;
     if (isEnterpriseSurface()) return scanEnterpriseQuota();
     if (state.busy.quotaScan || state.captchaGate.active) return;
     state.busy.quotaScan = true;
@@ -441,6 +442,7 @@
   }
 
   async function fetchSessionFullHistory(key, maxTurns = 20) {
+    if (state.identityMode) return;
     const s = state.sessions[key];
     if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
     if (s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId)))) {
@@ -510,6 +512,7 @@
   }
 
   async function pollAllSessions(singleKey = null, opts = null) {
+    if (state.identityMode) return;
     const force = Boolean(opts && opts.force);
     if (state.captchaGate.active || state.destroyed) return;
     if (!singleKey && state.busy.sessionPoll) return;

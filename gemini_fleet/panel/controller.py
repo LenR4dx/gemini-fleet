@@ -33,8 +33,11 @@ from ..config import (
     SESSIONS_FILE,
     STATE_DIR,
     STATE_FILE,
+    atomic_write_json,
     read_json,
 )
+
+PANEL_TARGET_FILE = STATE_DIR / "identity_panel_target.json"
 
 _KIND_MAP = {
     "LIVE": "WORKING",
@@ -90,6 +93,7 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
         project: str | None = None,
         surface: str = SURFACE_CONSUMER,
         agent_id: str = "",
+        account_key: str = "",
     ) -> dict[str, Any]:
         if not cid:
             return {
@@ -123,6 +127,8 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             "ackedRespId": acked_map.get(key) or acked_map.get(f"{acct}:{cid}"),
             "history": list(cs.get("history") or []),
         }
+        if account_key:
+            row["accountKey"] = account_key
         if surface == SURFACE_ENTERPRISE:
             row["surface"] = SURFACE_ENTERPRISE
             row["storageKey"] = key
@@ -143,6 +149,7 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             surface = str(entry.get("surface") or SURFACE_CONSUMER)
             by_slot[(acct, name)] = build_entry(
                 acct, cid, name, project=proj, surface=surface, agent_id=str(entry.get("agentId") or ""),
+                account_key=str(entry.get("accountKey") or ""),
             )
             if cid:
                 seen_cids.add((acct, cid))
@@ -165,10 +172,15 @@ def refresh_all_worker_statuses() -> dict[str, Any]:
     from ..backend.rpc import backend_scan
     from ..backend.state import load_tracked_conversations
     from ..backend.watcher import classify_and_update_state
+    from ..identities import IDENTITIES_FILE
 
     items = load_tracked_conversations(project=None, include_free=False)
+    unbound = 0
+    if IDENTITIES_FILE.exists():
+        unbound = sum(1 for item in items if not item.get("accountKey"))
+        items = [item for item in items if item.get("accountKey")]
     if not items:
-        return {"ok": True, "scanned": 0, "pendingDownloads": []}
+        return {"ok": True, "scanned": 0, "unbound": unbound, "pendingDownloads": []}
     raw = backend_scan(items, spacing_ms=120)
     enriched = classify_and_update_state(raw)
     pending_downloads = [
@@ -184,7 +196,7 @@ def refresh_all_worker_statuses() -> dict[str, Any]:
         for r in enriched
         if r.get("kind") == "DONE+DL" and not r.get("isAcked") and r.get("dlUrls")
     ]
-    return {"ok": True, "scanned": len(enriched), "pendingDownloads": pending_downloads}
+    return {"ok": True, "scanned": len(enriched), "unbound": unbound, "pendingDownloads": pending_downloads}
 
 
 def cmd_inject(args: argparse.Namespace) -> int:
@@ -234,6 +246,11 @@ def cmd_inject(args: argparse.Namespace) -> int:
             print(f"Refusing to inject: attached tab is not a Fleet origin ({chk})", file=sys.stderr)
             return 2
 
+        from ..identities import IDENTITIES_FILE
+        identity_mode = IDENTITIES_FILE.exists()
+        ab_eval(f"(() => {{ window.__ZED_FLEET_IDENTITY_MODE__ = {json.dumps(identity_mode)}; return true; }})()",
+                session=args.session, timeout=15, retries=0)
+
         if not args.target_url:
             # Stickily pin and keep-live the current Gemini hub tab so user browsing
             # in other tabs never causes agent-browser to drift off the panel tab.
@@ -256,7 +273,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
 
         should_seed = bool(args.seed or not getattr(args, "no_refresh_statuses", False))
         if should_seed:
-            seed = collect_seed_sessions()
+            seed = [] if identity_mode else collect_seed_sessions()
             just_scanned_ms = int(time.time() * 1000) if (refresh_summary and refresh_summary.get("ok") and refresh_summary.get("scanned", 0) > 0) else 0
             ab_eval(
                 f"(() => {{ window.__ZED_FLEET_SEED__ = {json.dumps(seed)}; "
@@ -279,6 +296,11 @@ def cmd_inject(args: argparse.Namespace) -> int:
             "JSON.stringify(window.__ZED_FLEET_PANEL__?.getState?.() || null)",
             session=args.session, use_stdin=True, timeout=30, retries=0,
         )
+        if identity_mode and isinstance(st, dict) and st.get("identityMode"):
+            current = read_session_target(args.session) or {}
+            target_id = str(current.get("targetId") or "")
+            if target_id:
+                atomic_write_json(PANEL_TARGET_FILE, {"session": args.session, "targetId": target_id})
         out: dict[str, Any] = {"ok": True, "injectedOn": chk.get("href"), "panelState": st}
         if refresh_summary is not None:
             out["statusRefresh"] = {
@@ -309,6 +331,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_seed(args: argparse.Namespace) -> int:
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        print(json.dumps({"ok": False, "error": "use_sync_dashboard_for_identity_bound_panel"}))
+        return 1
     seed = collect_seed_sessions()
     res = ab_eval(
         f"JSON.stringify(window.__ZED_FLEET_PANEL__?.seedSessions?.({json.dumps(seed)}) || {{ ok: false }})",
@@ -367,6 +393,46 @@ def cmd_sync_resources(args: argparse.Namespace) -> int:
         lock_fd.close()
 
 
+def cmd_sync_dashboard(args: argparse.Namespace) -> int:
+    """Push identity-bound local snapshots directly to one mounted panel target."""
+    from ..account_quota import identity_quotas
+    from ..identities import identity_target_snapshot, scoped_eval
+
+    if args.session != BROWSER_SESSION:
+        print(json.dumps({"ok": False, "error": "unsupported_browser_session"}))
+        return 1
+    try:
+        panel = read_json(PANEL_TARGET_FILE, None)
+        if not isinstance(panel, dict) or panel.get("session") != args.session or not panel.get("targetId"):
+            print(json.dumps({"ok": False, "error": "panel_not_found"}))
+            return 1
+        panel_id = str(panel["targetId"])
+        targets = identity_target_snapshot(session=args.session)
+        panel_target = next((t for t in targets if t.get("targetId") == panel_id), None)
+        if not panel_target:
+            print(json.dumps({"ok": False, "error": "panel_identity_unavailable"}))
+            return 1
+        quotas = identity_quotas()
+        refresh_all_worker_statuses()
+        keys_by_slot: dict[int, list[str]] = {}
+        for quota in quotas:
+            if isinstance(quota.get("acct"), int) and quota.get("accountKey"):
+                keys_by_slot.setdefault(quota["acct"], []).append(quota["accountKey"])
+        sessions = collect_seed_sessions()
+        bound_sessions = [s for s in sessions if s.get("accountKey") and keys_by_slot.get(s.get("acct")) == [s.get("accountKey")]]
+        payload = {"accounts": quotas, "sessions": bound_sessions,
+                   "resources": collect_seed_resources(force_refresh=bool(args.refresh_resources))}
+        js = "(() => window.__ZED_FLEET_PANEL__?.applyIdentitySnapshot?.(" + json.dumps(payload) + ") || {ok:false,error:'identity_panel_not_mounted'})()"
+        result = scoped_eval(panel_target["identity"], js, session=args.session, timeout=30, targets=[panel_target])
+        if isinstance(result, dict):
+            result["omittedUnboundSessions"] = len(sessions) - len(bound_sessions)
+        print(json.dumps(result, indent=2))
+        return 0 if isinstance(result, dict) and result.get("ok") else 1
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        print(json.dumps({"ok": False, "error": "dashboard_sync_failed"}))
+        return 1
+
+
 def cmd_eject(args: argparse.Namespace) -> int:
     ab_eval(
         "(() => { window.__ZED_FLEET_PANEL__?.destroy?.(); location.reload(); return 'reloading'; })()",
@@ -399,6 +465,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("sync-resources", help="Push fresh pi/agy/Colab resource telemetry into the mounted panel")
     pr.add_argument("--refresh", action="store_true")
     pr.set_defaults(func=cmd_sync_resources)
+
+    pb = sub.add_parser("sync-dashboard", help="Sync identity-bound accounts and workers to the mounted panel")
+    pb.add_argument("--refresh-resources", action="store_true")
+    pb.set_defaults(func=cmd_sync_dashboard)
 
     pe = sub.add_parser("eject", help="Destroy the panel and reload native Gemini Web UI")
     pe.set_defaults(func=cmd_eject)

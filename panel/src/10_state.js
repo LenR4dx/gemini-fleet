@@ -11,8 +11,9 @@
 
   const saved = loadPersisted();
   const state = {
-    accounts: saved.accounts || {},          // acct -> { acct, email, gaiaId, tier, planLabel, isDasher, hasPools, pools, targetWorkers, lastQuotaTs }
-    sessions: saved.sessions || {},          // `${acct}:${convId}` -> { acct, convId, name, title, kind, candState, respId, stepCount, lastStep, steps, respTail, respFull, dlUrls, zipNames, tsSec, lastChangeTs, firstSeenTs, lastPollTs, ackedRespId, draining }
+    identityMode: window.__ZED_FLEET_IDENTITY_MODE__ === true,
+    accounts: window.__ZED_FLEET_IDENTITY_MODE__ === true ? {} : (saved.accounts || {}),
+    sessions: window.__ZED_FLEET_IDENTITY_MODE__ === true ? {} : (saved.sessions || {}),
     retiredSessions: saved.retiredSessions || {}, // acct -> [ { acct, convId, name, title } ]
     resources: saved.resources || null,      // multi-resource snapshot from fleet_resources.py survey (LLM Lanes B1/B2 + Colab compute)
     logs: [],
@@ -406,6 +407,7 @@
   const MAX_WORKERS_PER_ACCOUNT = 15; // Google hard server limit: 15 concurrent running tasks per account
 
   function addWorkerForAccount(acct) {
+    if (state.identityMode) { addLog('warn', 'Use the local Fleet CLI to create identity-bound workers.'); return; }
     const a = state.accounts[acct];
     if (!a || a.isDasher) return;
     const prevTarget = ensureTargetWorkers(acct);
@@ -502,6 +504,7 @@
   }
 
   function removeWorkerForAccount(acct) {
+    if (state.identityMode) { addLog('warn', 'Use the local Fleet CLI to release identity-bound workers.'); return; }
     const a = state.accounts[acct];
     if (!a || a.isDasher) return;
     const prevTarget = ensureTargetWorkers(acct);

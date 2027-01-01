@@ -244,8 +244,9 @@
 
   const saved = loadPersisted();
   const state = {
-    accounts: saved.accounts || {},          // acct -> { acct, email, gaiaId, tier, planLabel, isDasher, hasPools, pools, targetWorkers, lastQuotaTs }
-    sessions: saved.sessions || {},          // `${acct}:${convId}` -> { acct, convId, name, title, kind, candState, respId, stepCount, lastStep, steps, respTail, respFull, dlUrls, zipNames, tsSec, lastChangeTs, firstSeenTs, lastPollTs, ackedRespId, draining }
+    identityMode: window.__ZED_FLEET_IDENTITY_MODE__ === true,
+    accounts: window.__ZED_FLEET_IDENTITY_MODE__ === true ? {} : (saved.accounts || {}),
+    sessions: window.__ZED_FLEET_IDENTITY_MODE__ === true ? {} : (saved.sessions || {}),
     retiredSessions: saved.retiredSessions || {}, // acct -> [ { acct, convId, name, title } ]
     resources: saved.resources || null,      // multi-resource snapshot from fleet_resources.py survey (LLM Lanes B1/B2 + Colab compute)
     logs: [],
@@ -639,6 +640,7 @@
   const MAX_WORKERS_PER_ACCOUNT = 15; // Google hard server limit: 15 concurrent running tasks per account
 
   function addWorkerForAccount(acct) {
+    if (state.identityMode) { addLog('warn', 'Use the local Fleet CLI to create identity-bound workers.'); return; }
     const a = state.accounts[acct];
     if (!a || a.isDasher) return;
     const prevTarget = ensureTargetWorkers(acct);
@@ -735,6 +737,7 @@
   }
 
   function removeWorkerForAccount(acct) {
+    if (state.identityMode) { addLog('warn', 'Use the local Fleet CLI to release identity-bound workers.'); return; }
     const a = state.accounts[acct];
     if (!a || a.isDasher) return;
     const prevTarget = ensureTargetWorkers(acct);
@@ -1670,6 +1673,7 @@ const ZF_ENTERPRISE = (() => {
   }
 
   async function scanAllQuotas(maxProbe = 15) {
+    if (state.identityMode) return;
     if (isEnterpriseSurface()) return scanEnterpriseQuota();
     if (state.busy.quotaScan || state.captchaGate.active) return;
     state.busy.quotaScan = true;
@@ -1859,6 +1863,7 @@ const ZF_ENTERPRISE = (() => {
   }
 
   async function fetchSessionFullHistory(key, maxTurns = 20) {
+    if (state.identityMode) return;
     const s = state.sessions[key];
     if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
     if (s.surface === 'enterprise' || (isEnterpriseSurface() && s.surface !== 'consumer' && /^\d+$/.test(String(s.convId)))) {
@@ -1928,6 +1933,7 @@ const ZF_ENTERPRISE = (() => {
   }
 
   async function pollAllSessions(singleKey = null, opts = null) {
+    if (state.identityMode) return;
     const force = Boolean(opts && opts.force);
     if (state.captchaGate.active || state.destroyed) return;
     if (!singleKey && state.busy.sessionPoll) return;
@@ -2123,6 +2129,7 @@ const ZF_ENTERPRISE = (() => {
   }
 
   function enqueueAction(action, fromUserGesture = false) {
+    if (state.identityMode) { addLog('warn', 'Identity-bound actions must be sent through the local Fleet CLI.'); return; }
     const dup = state.actionQueue.find(
       (a) => a.type === action.type && a.acct === action.acct && (a.convId || '') === (action.convId || '') && action.type !== 'PROVISION_WORKER'
     );
@@ -2283,6 +2290,7 @@ const ZF_ENTERPRISE = (() => {
   }
 
   async function drainActionQueue(fromUserGesture = false) {
+    if (state.identityMode) return;
     if (state.busy.actionRunning || state.captchaGate.active || state.destroyed) return;
     if (!state.actionQueue.length) return;
     state.busy.actionRunning = true;
@@ -2739,6 +2747,9 @@ const ZF_ENTERPRISE = (() => {
     topbarEl.appendChild(
       el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Gemini Fleet' }))
     );
+    if (state.identityMode) {
+      topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#fbbf24' }, text: 'Read-only · use Fleet CLI for actions' }));
+    }
 
     const pills = el('div', { className: 'zf-pills' });
     const pillSpecs = [
@@ -2813,7 +2824,7 @@ const ZF_ENTERPRISE = (() => {
     const width = Math.min(100, Math.max(0, pct * 100));
     const fillCls = width >= 90 ? 'zf-bar-high' : width >= 60 ? 'zf-bar-mid' : 'zf-bar-low';
     // Only show reset countdown if usage > 90%
-    const showReset = pct > 0.9 && pool?.windowRefreshesAt;
+    const showReset = (state.identityMode || pct > 0.9) && pool?.windowRefreshesAt;
     const resetStr = showReset ? ` ↻${fmtReset(pool.windowRefreshesAt)}` : '';
     return el(
       'div',
@@ -2888,12 +2899,15 @@ const ZF_ENTERPRISE = (() => {
               renderCompactQuotaCol('5h', a.pools?.GXU_FIVE_HOURLY),
               renderCompactQuotaCol('Wk', a.pools?.GXU_WEEKLY)
             )
-          : el('div', { style: { fontSize: '10.5px', color: '#64748b' }, text: a.isDasher ? 'Workspace (no Ultra pool)' : 'No quota pool' }),
+          : el('div', { style: { fontSize: '10.5px', color: '#64748b' }, text: state.identityMode ? (a.err || 'Quota unknown') : (a.isDasher ? 'Workspace (no Ultra pool)' : 'No quota pool') }),
+        state.identityMode && a.pools?.BOUNDED_CAP_DAILY
+          ? el('div', { style: { fontSize: '10.5px', color: '#94a3b8' }, text: `Daily credits: ${a.pools.BOUNDED_CAP_DAILY.remainingCredits ?? '?'}` })
+          : null,
         el(
           'div',
           { className: 'zf-acct-row3' },
           countNode,
-          !a.isDasher
+          !a.isDasher && !state.identityMode
             ? el(
                 'div',
                 { className: 'zf-wbtns' },
@@ -3847,6 +3861,8 @@ const ZF_ENTERPRISE = (() => {
     syncCh.onmessage = (ev) => {
       const m = ev?.data;
       if (!m || typeof m !== 'object' || state.destroyed) return;
+      // Legacy origin-local broadcasts do not carry a verified account identity.
+      if (state.identityMode) return;
       if (m.type === 'ACK') {
         if (m.historyEvent && m.convId) {
           const ackKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
@@ -3966,6 +3982,7 @@ const ZF_ENTERPRISE = (() => {
   window.__ZED_FLEET_PANEL__ = {
     version: '2.0.0',
     getState: () => ({
+      identityMode: state.identityMode,
       accounts: state.accounts,
       sessionCount: Object.keys(state.sessions).length,
       counts: countKinds(),
@@ -4233,6 +4250,41 @@ const ZF_ENTERPRISE = (() => {
       persistState();
       renderAll();
       return { added, total: Object.keys(state.sessions).length };
+    },
+    applyIdentitySnapshot: (snapshot) => {
+      if (!state.identityMode || !snapshot || !Array.isArray(snapshot.accounts) || !Array.isArray(snapshot.sessions)) {
+        return {ok:false, error:'identity_snapshot_invalid'};
+      }
+      if (snapshot.sessions.length) {
+        window.__ZED_FLEET_PANEL__.seedSessions(snapshot.sessions, {replace:true, forceTarget:true, liveUpdate:true});
+      } else {
+        state.sessions = {};
+      }
+      const counts = {};
+      for (const row of snapshot.accounts) {
+        if (Number.isInteger(row.acct) && row.acct >= 0) counts[row.acct] = (counts[row.acct] || 0) + 1;
+      }
+      state.accounts = {};
+      for (const row of snapshot.accounts) {
+        const acct = row.acct;
+        if (!Number.isInteger(acct) || acct < 0 || counts[acct] !== 1) continue;
+        const pools = {};
+        for (const p of Array.isArray(row.pools) ? row.pools : []) {
+          if (p?.poolType) pools[p.poolType] = {percentageUsed:p.percentageUsed, remainingCredits:p.remainingCredits,
+            windowRefreshesAt:p.gxu?.windowRefreshesAt || null};
+        }
+        const enterprise = row.surface === 'enterprise';
+        state.accounts[acct] = {acct, surface:row.surface, accountKey:row.accountKey || null,
+          planLabel:enterprise ? 'Enterprise' : (row.subscriptionTier ? `${row.subscriptionTier} · plan unknown` : 'Unknown'),
+          tier:row.subscriptionTier || null, isDasher:false, hasPools:Object.keys(pools).length > 0, pools,
+          quotaNote:enterprise ? 'Remaining quota unknown' : '', targetWorkers:acctSessions(acct).length,
+          lastQuotaTs:Date.now(), err:row.ok ? null : (row.error || 'unavailable')};
+      }
+      if (snapshot.resources && typeof snapshot.resources === 'object') state.resources = snapshot.resources;
+      state.lastQuotaPollTs = Date.now();
+      persistState(); renderAll();
+      return {ok:true, accounts:Object.keys(state.accounts).length, sessions:Object.keys(state.sessions).length,
+        ambiguousSlots:Object.values(counts).filter(n => n > 1).length};
     },
     updateResources: (resObj) => {
       if (resObj && typeof resObj === 'object') {

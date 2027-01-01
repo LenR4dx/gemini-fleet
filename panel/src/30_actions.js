@@ -89,6 +89,7 @@
   }
 
   function enqueueAction(action, fromUserGesture = false) {
+    if (state.identityMode) { addLog('warn', 'Identity-bound actions must be sent through the local Fleet CLI.'); return; }
     const dup = state.actionQueue.find(
       (a) => a.type === action.type && a.acct === action.acct && (a.convId || '') === (action.convId || '') && action.type !== 'PROVISION_WORKER'
     );
@@ -249,6 +250,7 @@
   }
 
   async function drainActionQueue(fromUserGesture = false) {
+    if (state.identityMode) return;
     if (state.busy.actionRunning || state.captchaGate.active || state.destroyed) return;
     if (!state.actionQueue.length) return;
     state.busy.actionRunning = true;
