@@ -81,6 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--max-queue-per-profile", type=int, default=2)
     p_dp.add_argument("--dry-run", action="store_true")
 
+    p_pl = sub.add_parser("plan", help="Dry-run heterogeneous capability/quota-aware scheduling plan")
+    p_pl.add_argument("--jobs", required=True)
+    p_pl.add_argument("--project", default=os.environ.get("GEMINI_PROJECT"))
+    p_pl.add_argument("--cwd")
+    p_pl.add_argument("--skip-web", action="store_true")
+    p_pl.add_argument("--max-parallel", type=int, default=8)
+    p_pl.add_argument("--max-queue-per-profile", type=int, default=2)
+
     p_cb = sub.add_parser("colab", help="Multi-account Colab high-mem offload farm (NON-PMU ONLY; zero standby VMs)")
     p_cb.add_argument("colab_action", choices=["status", "provision", "exec", "reap", "reaper", "reaper-start", "reaper-status", "reaper-stop"])
     p_cb.add_argument("--profile")
@@ -150,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.subcmd == "dispatch":
+        return cmd_dispatch(args)
+    if args.subcmd == "plan":
+        args.dry_run = True
         return cmd_dispatch(args)
     if args.subcmd == "colab":
         return cmd_colab(args)

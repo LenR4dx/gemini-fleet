@@ -233,6 +233,94 @@ def run_agy_session(
         _refresh_panel_resources(async_bg=True, min_interval_s=0.0)
 
 
+def _cmd_dispatch_identity(args: argparse.Namespace, jobs: list[dict[str, Any]], survey: dict[str, Any]) -> int:
+    """Identity-bound heterogeneous scheduler dispatch (Web Consumer/Enterprise + AGY + enabled Pi)."""
+    from ..account_dispatch import identity_new_worker, list_pending_creations
+    from ..backend.dispatch import enqueue_webui_launch, peek_webui_launch_pacer
+    from ..backend.state import load_sessions_raw
+    from ..scheduler import plan_heterogeneous_dispatch
+
+    ps = survey["prioritySummary"]
+    web_accounts = [] if args.skip_web else list((survey.get("web") or {}).get("accounts") or [])
+    sessions = load_sessions_raw()
+    pending = list_pending_creations()
+    pacer = peek_webui_launch_pacer() if web_accounts else {}
+    planned = plan_heterogeneous_dispatch(
+        jobs,
+        web_accounts=web_accounts,
+        sessions=sessions,
+        pending_creations=pending,
+        agy_profiles=list(survey.get("agy") or []),
+        pi_api_ready=list(ps.get("tier2a_piApiKeyReady") or []),
+        pi_oauth_ready=list(ps.get("tier2b_piOAuthReady") or []),
+        pacer_state=pacer,
+        max_queue_per_profile=max(1, int(args.max_queue_per_profile)),
+    )
+    summary_assignments = [
+        {k: v for k, v in a.items() if k != "job"}
+        for a in planned["assignments"]
+    ]
+    print(json.dumps({
+        "planned": planned["planned"],
+        "unassigned": planned["unassigned"],
+        "assignments": summary_assignments,
+        "unassignedDetails": planned["unassignedDetails"],
+    }, indent=2))
+    if args.dry_run:
+        return 0 if planned["unassigned"] == 0 else 1
+
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(args.max_parallel))) as ex:
+        futs: list[concurrent.futures.Future[Any]] = []
+        for item in planned["assignments"]:
+            job = item["job"]
+            prompt = read_prompt(job.get("prompt"), job.get("promptFile"))
+            cwd = job.get("cwd") or args.cwd
+            if item["service"] == "web":
+                if item.get("queued"):
+                    if not args.project:
+                        results.append({"ok": False, "service": "web", "jobId": item["jobId"], "error": "project_required_for_queued_web_launch"})
+                        continue
+                    queued = enqueue_webui_launch(
+                        args.project,
+                        [{"text": prompt, "acct": item["acct"], "name": job.get("name"),
+                          "model": item["model"], "effort": item["effort"],
+                          "attachments": job.get("attachments") or []}],
+                        model=item["model"],
+                        effort=item["effort"],
+                    )
+                    results.append({"ok": bool(queued and queued[0].get("ok")), "service": "web",
+                                    "jobId": item["jobId"], "acct": item["acct"], "queued": True,
+                                    "queuedFile": queued[0].get("queuedFile") if queued else None})
+                else:
+                    futs.append(ex.submit(
+                        identity_new_worker,
+                        int(item["acct"]),
+                        prompt,
+                        name=job.get("name"),
+                        model=item["model"],
+                        effort=item["effort"],
+                        project=args.project,
+                        approval=job.get("approval") or "ASK",
+                        attachments=job.get("attachments") or None,
+                    ))
+            elif item["service"] == "agy":
+                futs.append(ex.submit(
+                    run_agy_session,
+                    item["profile"],
+                    prompt,
+                    cwd=cwd,
+                    model=item["model"],
+                ))
+            elif item["service"] in ("pi-api-key", "pi-oauth"):
+                mode = "api-key" if item["service"] == "pi-api-key" else "oauth"
+                futs.append(ex.submit(run_pi_session, item["profile"], mode, prompt, cwd=cwd, model=item.get("model")))
+        for f in futs:
+            results.append(f.result())
+    print(json.dumps({"results": results}, indent=2))
+    return 0 if results and all(r.get("ok") for r in results) and planned["unassigned"] == 0 else 1
+
+
 def cmd_dispatch(args: argparse.Namespace) -> int:
     """Interleave jobs simultaneously across Lane A (Web UI) and Lane B (B1 pi API+OAuth -> B2 agy)."""
     jobs = json.loads(Path(args.jobs).read_text())
@@ -241,6 +329,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     survey = run_survey(live_web=not args.skip_web, live_agy_quota=True, live_colab=False)
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        return _cmd_dispatch_identity(args, jobs, survey)
     ps = survey["prioritySummary"]
     remaining = list(jobs)
     plan: list[dict[str, Any]] = []

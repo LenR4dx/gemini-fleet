@@ -400,11 +400,13 @@ class ResourcesAndColabTests(unittest.TestCase):
                 project="zed",
             )
             with (
+                mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as m_id,
                 mock.patch.object(runners_mod, "run_survey", return_value=fake_survey),
                 mock.patch.object(runners_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=fake_free)) as m_sub,
                 mock.patch.object(gf_disp, "enqueue_webui_launch", return_value=[{"ok": True, "queuedFile": "a.json"}, {"ok": True, "queuedFile": "b.json"}]) as m_enq,
                 mock.patch.object(gf_disp, "drain_webui_launch_queue", return_value={"launched": 1, "pending": 1}) as m_drain,
             ):
+                m_id.exists.return_value = False
                 rc = runners_mod.cmd_dispatch(args)
             self.assertEqual(rc, 0)
             m_enq.assert_called_once()

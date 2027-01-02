@@ -192,6 +192,12 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
         raise RuntimeError("ENTERPRISE_UPLOAD_UNSUPPORTED")
     worker_name = name or f"u{int(slot)}_{uuid.uuid4().hex[:10]}"
     use_model, use_effort = model or DEFAULT_MODEL, effort or DEFAULT_EFFORT
+    from .scheduler import get_active_cooldowns, record_cooldown
+    active_cds = get_active_cooldowns()
+    if account["accountKey"] in active_cds or f"slot:{int(slot)}" in active_cds:
+        cd = active_cds.get(account["accountKey"]) or active_cds.get(f"slot:{int(slot)}") or {}
+        return {"ok": False, "name": worker_name, "acct": int(slot), "surface": account["surface"],
+                "error": "cooldown_active", "remainingSecs": cd.get("remainingSecs")}
     operation_id = _begin_creation(account, worker_name, project, lease_token)
     submission_started = False
     try:
@@ -228,6 +234,11 @@ def identity_new_worker(slot: int, prompt: str, *, name: str | None = None, mode
         verify = result.get("verify") if account["surface"] == "consumer" and isinstance(result, dict) else None
         task_id = str((send or {}).get("convId") or (send or {}).get("taskId") or "") if isinstance(send, dict) else ""
         if not isinstance(send, dict) or not send.get("ok") or not task_id:
+            err_txt = str((send or {}).get("error") or (send or {}).get("blocked") or "") if isinstance(send, dict) else ""
+            status_code = (send or {}).get("status") if isinstance(send, dict) else None
+            if status_code == 429 or any(tok in err_txt.upper() for tok in ("HTTP_429", "QUOTA_EXHAUSTED", "CONCURRENCY_LIMIT_REACHED", "RESOURCE_EXHAUSTED")):
+                record_cooldown(account["accountKey"], 180.0, err_txt or f"http_{status_code}",
+                                retry_after=(send or {}).get("retryAfter") if isinstance(send, dict) else None)
             _mark_creation(operation_id, "unknown", error="creation_outcome_unconfirmed")
             return {"ok": False, "name": worker_name, "acct": int(slot), "surface": account["surface"],
                     "operationId": operation_id, "error": "creation_outcome_unconfirmed", "send": send}

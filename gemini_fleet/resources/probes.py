@@ -92,11 +92,21 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                         pctw = None if not isinstance(pw, dict) or pw.get("percentageUsed") is None else round(float(pw["percentageUsed"]) * 100.0, 1)
                         accts.append({
                             "acct": item.get("acct"),
+                            "accountKey": item.get("accountKey"),
+                            "ok": item.get("ok", True),
+                            "status": "DISCOVERED" if item.get("ok", True) else "UNAVAILABLE",
                             "email": (item.get("email") or "").strip().lower() or None,
                             "plan": plan,
                             "isUltra": is_ultra,
                             "pct5h": pct5,
                             "pctWeekly": pctw,
+                            "remaining5h": p5.get("remainingCredits") if isinstance(p5, dict) else None,
+                            "remainingWeekly": pw.get("remainingCredits") if isinstance(pw, dict) else None,
+                            "reset5h": (p5.get("gxu") or {}).get("windowRefreshesAt") if isinstance(p5, dict) and isinstance(p5.get("gxu"), dict) else None,
+                            "resetWeekly": (pw.get("gxu") or {}).get("windowRefreshesAt") if isinstance(pw, dict) and isinstance(pw.get("gxu"), dict) else None,
+                            "models": list(item.get("models") or []),
+                            "modelsVerified": bool(item.get("modelsVerified")),
+                            "capabilities": dict(item.get("capabilities") or {}),
                             "maxWorkers": None,
                             "surface": item.get("surface") or "consumer",
                         })
