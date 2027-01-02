@@ -117,6 +117,105 @@ process.stdout.write(JSON.stringify({out,accounts:state.accounts}));
             self.assertEqual(controller.cmd_watch_dashboard(args), 1)
         sync.assert_not_called()
 
+    def test_ui_action_bridge_is_idempotent_and_fails_closed_on_identity_mismatch(self) -> None:
+        from gemini_fleet.panel import actions
+        from gemini_fleet import config
+        from gemini_fleet.backend import state
+
+        key = "a" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(actions, "PROCESSED_UI_ACTIONS_FILE", root / "actions.json"), \
+                 mock.patch.object(config, "STATE_LOCK_FILE", root / "state.lock"), \
+                 mock.patch.object(state, "SESSIONS_FILE", root / "sessions.json"), \
+                 mock.patch.object(state, "STATE_FILE", root / "state.json"):
+                state.save_sessions_raw([{"acct": 1, "name": "w1", "convId": "abc", "surface": "consumer", "accountKey": key, "project": "demo"}])
+                # Wrong accountKey must fail closed without calling RPC
+                with mock.patch("gemini_fleet.account_tasks.identity_abort") as abort:
+                    bad = actions.execute_ui_action({"actionId": "act_mismatch_1", "type": "ABORT_WORKER",
+                                                     "accountKey": "b" * 64, "name": "w1", "convId": "abc"})
+                self.assertFalse(bad["ok"])
+                self.assertEqual(bad["error"], "worker_identity_mismatch_or_unavailable")
+                abort.assert_not_called()
+
+                # Same actionId submitted twice executes mutating action ONLY once
+                with mock.patch("gemini_fleet.account_tasks.identity_abort", return_value={"ok": True, "convId": "abc"}) as abort:
+                    first = actions.execute_ui_action({"actionId": "act_abort_0001", "type": "ABORT_WORKER",
+                                                       "accountKey": key, "name": "w1", "convId": "abc"})
+                    second = actions.execute_ui_action({"actionId": "act_abort_0001", "type": "ABORT_WORKER",
+                                                        "accountKey": key, "name": "w1", "convId": "abc"})
+                self.assertTrue(first["ok"])
+                self.assertTrue(second["ok"])
+                self.assertTrue(second.get("deduplicated"))
+                self.assertEqual(abort.call_count, 1)
+
+    def test_ui_action_bridge_routes_all_identity_actions(self) -> None:
+        from gemini_fleet.panel import actions
+        from gemini_fleet import config
+        from gemini_fleet.backend import state
+
+        key = "a" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(actions, "PROCESSED_UI_ACTIONS_FILE", root / "actions.json"), \
+                 mock.patch.object(config, "STATE_LOCK_FILE", root / "state.lock"), \
+                 mock.patch.object(state, "SESSIONS_FILE", root / "sessions.json"), \
+                 mock.patch.object(state, "STATE_FILE", root / "state.json"):
+                state.save_sessions_raw([{"acct": 1, "name": "w1", "convId": "abc", "surface": "consumer", "accountKey": key, "project": "demo"}])
+                inv = {"accounts": [{"accountKey": key, "surface": "consumer", "fleetSlot": 1, "status": "DISCOVERED"}]}
+                with mock.patch("gemini_fleet.identities.refresh_identity_inventory", return_value=inv), \
+                     mock.patch("gemini_fleet.account_dispatch.identity_new_worker", return_value={"ok": True, "convId": "new1"}) as nw, \
+                     mock.patch("gemini_fleet.account_tasks.identity_result", return_value={"respFull": "hi", "artifacts": []}) as ir, \
+                     mock.patch("gemini_fleet.account_tasks.identity_release", return_value=[{"ok": True, "localReleased": True}]) as rel, \
+                     mock.patch("gemini_fleet.account_approval.inspect_consumer_approval", return_value={"ok": True, "card": {"fingerprint": "f" * 64}}) as ic, \
+                     mock.patch("gemini_fleet.account_tasks.identity_approve", return_value={"ok": True}) as ap:
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_refresh_1", "type": "REFRESH_NOW"})["refreshRequested"])
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_new_work_1", "type": "NEW_WORKER", "accountKey": key, "prompt": "hi", "model": "Neon"})["ok"])
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_fetch_res1", "type": "FETCH_RESULT", "accountKey": key, "name": "w1", "convId": "abc"})["ok"])
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_insp_card1", "type": "INSPECT_APPROVAL_CARD", "accountKey": key, "name": "w1", "convId": "abc"})["ok"])
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_conf_appr1", "type": "CONFIRM_APPROVAL", "accountKey": key, "name": "w1", "convId": "abc", "fingerprint": "f" * 64, "actionIndex": 0})["ok"])
+                    self.assertTrue(actions.execute_ui_action({"actionId": "id_release_01", "type": "RELEASE_WORKER", "accountKey": key, "name": "w1", "convId": "abc"})["ok"])
+                nw.assert_called_once()
+                ir.assert_called_once()
+                ic.assert_called_once()
+                ap.assert_called_once()
+                rel.assert_called_once()
+
+    def test_panel_drain_and_apply_ui_action_result(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        script = r'''
+const fs=require('fs'), s=fs.readFileSync(process.env.BOOT,'utf8');
+const a=s.indexOf('    applyIdentitySnapshot: (snapshot) => {');
+const b=s.indexOf('    updateResources:',a);
+const state={identityMode:true,accounts:{},sessions:{'1:abc':{acct:1,convId:'abc',name:'w1'}},resources:null,
+  uiActionOutbox:[{actionId:'id_00001',type:'FETCH_RESULT'}],uiActionResults:{},uiBridgeLastSeenTs:0,
+  approvalCards:{},pendingCreations:[],cooldowns:{}};
+const window={__ZED_FLEET_PANEL__:{seedSessions:(items)=>{for(const x of items)state.sessions[x.name]=x;}}};
+const api=new Function('state','window','acctSessions','persistState','renderAll','addLog',`return ({${s.slice(a,b)}});`)(
+  state,window,(n)=>Object.values(state.sessions).filter(x=>x.acct===n),()=>{},()=>{},()=>{}
+);
+api.applyIdentitySnapshot({accounts:[{acct:1,surface:'consumer',ok:true,models:['Neon'],modelsVerified:true}],
+  sessions:[{acct:1,convId:'abc',name:'w1'}],pendingCreations:[{operationId:'op1'}],cooldowns:{x:{remainingSecs:30}},bridgeActive:true});
+const drained=api.drainUiActions();
+const secondDrain=api.drainUiActions();
+api.applyUiActionResult('id_00001',{ok:true,type:'FETCH_RESULT',acct:1,convId:'abc',respFull:'DONE_TEXT',completeness:'COMPLETE',resultSource:'widgetStreamTask'});
+process.stdout.write(JSON.stringify({drainedLen:drained.length,secondDrainLen:secondDrain.length,
+  pendingLen:state.pendingCreations.length,respFull:state.sessions['1:abc'].respFull,
+  completeness:state.sessions['1:abc'].completeness,bridgeSet:state.uiBridgeLastSeenTs>0,
+  models:state.accounts[1].models}));
+'''
+        result = subprocess.run(["node", "-e", script], env={**os.environ, "BOOT": str(ROOT / "panel/src/70_bootstrap.js")},
+                                capture_output=True, text=True, check=True)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["drainedLen"], 1)
+        self.assertEqual(data["secondDrainLen"], 0)
+        self.assertEqual(data["pendingLen"], 1)
+        self.assertEqual(data["respFull"], "DONE_TEXT")
+        self.assertEqual(data["completeness"], "COMPLETE")
+        self.assertTrue(data["bridgeSet"])
+        self.assertEqual(data["models"], ["Neon"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,6 +122,9 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             "respFull": str(cs.get("respFull") or "")[-10000:],
             "dlUrls": list(cs.get("dlUrls") or []),
             "zipNames": list(cs.get("zipNames") or [])[:6],
+            "artifacts": list(cs.get("artifacts") or [])[:100],
+            "completeness": cs.get("completeness"),
+            "resultSource": cs.get("resultSource"),
             "lastChangeTs": cs.get("lastChangeTs"),
             "firstSeenTs": cs.get("firstSeenTs"),
             "lastPollTs": cs.get("lastPollTs"),
@@ -396,8 +399,10 @@ def cmd_sync_resources(args: argparse.Namespace) -> int:
 
 def cmd_sync_dashboard(args: argparse.Namespace) -> int:
     """Push identity-bound local snapshots directly to one mounted panel target."""
+    from ..account_dispatch import list_pending_creations
     from ..account_quota import identity_quotas
     from ..identities import identity_target_snapshot, scoped_eval
+    from ..scheduler import get_active_cooldowns
 
     if args.session != BROWSER_SESSION:
         print(json.dumps({"ok": False, "error": "unsupported_browser_session"}))
@@ -421,8 +426,14 @@ def cmd_sync_dashboard(args: argparse.Namespace) -> int:
                 keys_by_slot.setdefault(quota["acct"], []).append(quota["accountKey"])
         sessions = collect_seed_sessions()
         bound_sessions = [s for s in sessions if s.get("accountKey") and keys_by_slot.get(s.get("acct")) == [s.get("accountKey")]]
-        payload = {"accounts": quotas, "sessions": bound_sessions,
-                   "resources": collect_seed_resources(force_refresh=bool(args.refresh_resources))}
+        payload = {
+            "accounts": quotas,
+            "sessions": bound_sessions,
+            "pendingCreations": list_pending_creations(),
+            "cooldowns": get_active_cooldowns(),
+            "bridgeActive": bool(getattr(args, "_bridge_active", False)),
+            "resources": collect_seed_resources(force_refresh=bool(args.refresh_resources)),
+        }
         js = "(() => window.__ZED_FLEET_PANEL__?.applyIdentitySnapshot?.(" + json.dumps(payload) + ") || {ok:false,error:'identity_panel_not_mounted'})()"
         result = scoped_eval(panel_target["identity"], js, session=args.session, timeout=30, targets=[panel_target])
         if isinstance(result, dict):
@@ -434,11 +445,65 @@ def cmd_sync_dashboard(args: argparse.Namespace) -> int:
         return 1
 
 
+def poll_and_process_panel_actions(session: str = BROWSER_SESSION) -> tuple[int, bool]:
+    """Drain queued UI actions from the mounted panel and execute them idempotently."""
+    from ..identities import identity_target_snapshot, scoped_eval
+    from .actions import execute_ui_action
+
+    if session != BROWSER_SESSION:
+        return (0, False)
+    panel = read_json(PANEL_TARGET_FILE, None)
+    if not isinstance(panel, dict) or panel.get("session") != session or not panel.get("targetId"):
+        return (0, False)
+    panel_id = str(panel["targetId"])
+    targets = identity_target_snapshot(session=session)
+    panel_target = next((t for t in targets if t.get("targetId") == panel_id), None)
+    if not panel_target:
+        return (0, False)
+    actions = scoped_eval(
+        panel_target["identity"],
+        "(() => window.__ZED_FLEET_PANEL__?.drainUiActions?.() || [])()",
+        session=session, timeout=15, targets=[panel_target],
+    )
+    if not isinstance(actions, list) or not actions:
+        return (0, False)
+    handled = 0
+    refresh_requested = False
+    for action in actions:
+        result = execute_ui_action(action)
+        handled += 1
+        if result.get("refreshRequested") or str(result.get("type") or "") in (
+            "NEW_WORKER", "FOLLOWUP_PROMPT", "ABORT_WORKER", "RELEASE_WORKER", "CONFIRM_APPROVAL", "RECONCILE_CLEAR"
+        ):
+            refresh_requested = True
+        aid = str(result.get("actionId") or "")
+        js = f"(() => window.__ZED_FLEET_PANEL__?.applyUiActionResult?.({json.dumps(aid)}, {json.dumps(result)}) || {{ok:false}})()"
+        try:
+            scoped_eval(panel_target["identity"], js, session=session, timeout=15, targets=[panel_target])
+        except RuntimeError:
+            pass
+    return (handled, refresh_requested)
+
+
+def cmd_process_actions(args: argparse.Namespace) -> int:
+    try:
+        handled, refresh = poll_and_process_panel_actions(args.session)
+        print(json.dumps({"ok": True, "handled": handled, "refreshRequested": refresh}, indent=2))
+        if refresh and getattr(args, "sync_if_needed", False):
+            args._bridge_active = True
+            cmd_sync_dashboard(args)
+        return 0
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+
 def cmd_watch_dashboard(args: argparse.Namespace) -> int:
-    """Periodically synchronize the mounted panel, with only one watcher per state dir."""
+    """Periodically synchronize the mounted panel and process UI bridge actions."""
     if not math.isfinite(args.interval) or args.interval < 60:
         print(json.dumps({"ok": False, "error": "interval_must_be_at_least_60_seconds"}))
         return 1
+    action_poll = max(1.0, float(getattr(args, "action_poll", 2.0)))
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "identity_dashboard_watch.lock").open("a+") as lock:
         try:
@@ -446,11 +511,24 @@ def cmd_watch_dashboard(args: argparse.Namespace) -> int:
         except BlockingIOError:
             print(json.dumps({"ok": False, "error": "dashboard_watcher_already_running"}))
             return 1
+        args._bridge_active = True
         try:
+            last_sync = 0.0
             while True:
-                cmd_sync_dashboard(args)
-                sys.stdout.flush()
-                time.sleep(args.interval)
+                now = time.time()
+                if last_sync == 0.0 or (now - last_sync) >= args.interval:
+                    cmd_sync_dashboard(args)
+                    sys.stdout.flush()
+                    last_sync = time.time()
+                time.sleep(min(action_poll, args.interval))
+                try:
+                    handled, refresh = poll_and_process_panel_actions(args.session)
+                except RuntimeError:
+                    handled, refresh = (0, False)
+                if handled and refresh and (time.time() - last_sync) >= 15.0:
+                    cmd_sync_dashboard(args)
+                    sys.stdout.flush()
+                    last_sync = time.time()
         except KeyboardInterrupt:
             return 0
 
@@ -492,10 +570,16 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--refresh-resources", action="store_true")
     pb.set_defaults(func=cmd_sync_dashboard)
 
-    pw = sub.add_parser("watch-dashboard", help="Refresh the identity-bound dashboard until interrupted")
+    pw = sub.add_parser("watch-dashboard", help="Refresh the identity-bound dashboard and handle UI actions until interrupted")
     pw.add_argument("--interval", type=float, default=120.0, help="Seconds between refreshes (minimum 60)")
+    pw.add_argument("--action-poll", type=float, default=2.0, help="Seconds between local UI action bridge checks")
     pw.add_argument("--refresh-resources", action="store_true")
     pw.set_defaults(func=cmd_watch_dashboard)
+
+    pa = sub.add_parser("process-actions", help="Drain and execute queued dashboard UI actions once")
+    pa.add_argument("--sync-if-needed", action="store_true")
+    pa.add_argument("--refresh-resources", action="store_true")
+    pa.set_defaults(func=cmd_process_actions)
 
     pe = sub.add_parser("eject", help="Destroy the panel and reload native Gemini Web UI")
     pe.set_defaults(func=cmd_eject)

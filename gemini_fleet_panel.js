@@ -285,10 +285,45 @@
     drawerKey: null,
     inspectResourceWorker: null,
     showGapsModal: false,
+    newWorkerModalAcct: null,
+    showPendingModal: false,
+    pendingCreations: [],
+    cooldowns: {},
+    approvalCards: {},
+    confirmReleaseKey: null,
+    uiActionOutbox: [],
+    uiActionResults: {},
+    uiBridgeLastSeenTs: 0,
     runnerWin: null,
     destroyed: false,
     timers: [],
   };
+
+  function queueIdentityAction(spec) {
+    if (!state.identityMode || !spec || typeof spec !== 'object' || !spec.type) return null;
+    const dedupKey = spec.convId ? `${spec.type}|${spec.accountKey || ''}|${spec.convId}` : null;
+    if (dedupKey) {
+      const dup = state.uiActionOutbox.find((a) => `${a.type}|${a.accountKey || ''}|${a.convId || ''}` === dedupKey);
+      if (dup) {
+        addLog('warn', `Action ${spec.type} already queued for ${spec.name || spec.convId}.`);
+        return dup.actionId;
+      }
+    }
+    const rawId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(16)}_${Math.random().toString(36).slice(2, 12)}`;
+    const actionId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48);
+    const item = { actionId, createdTs: Date.now(), ...spec };
+    state.uiActionOutbox.push(item);
+    state.uiActionResults[actionId] = { status: 'pending', type: spec.type, ts: Date.now() };
+    const bridgeAlive = state.uiBridgeLastSeenTs > 0 && (Date.now() - state.uiBridgeLastSeenTs) < 15000;
+    addLog(bridgeAlive ? 'info' : 'warn',
+      bridgeAlive
+        ? `Queued ${spec.type}${spec.name ? ' for ' + spec.name : ''} via local bridge.`
+        : `Queued ${spec.type} — start "python3 gemini_panel.py watch-dashboard" to execute.`);
+    renderAll();
+    return actionId;
+  }
 
   // Purge any persisted phantom duplicate accounts (e.g., u/9..u/15 fallback clones of u/0)
   (() => {
@@ -3276,10 +3311,29 @@ const ZF_ENTERPRISE = (() => {
       el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Gemini Fleet' }))
     );
     if (state.identityMode) {
-      topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#fbbf24' }, text: 'Read-only · use Fleet CLI for actions' }));
+      const bridgeOnline = state.uiBridgeLastSeenTs > 0 && (Date.now() - state.uiBridgeLastSeenTs) < 15000;
+      topbarEl.appendChild(el('span', {
+        style: { fontSize: '11px', color: bridgeOnline ? '#4ade80' : '#fbbf24' },
+        text: bridgeOnline ? 'Bridge active' : 'Bridge offline · run watch-dashboard',
+      }));
       const age = state.lastQuotaPollTs ? Math.max(0, Math.floor((Date.now() - state.lastQuotaPollTs) / 1000)) : null;
       topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: age === null || age > 300 ? '#f87171' : '#94a3b8' },
         text: age === null ? 'Not synchronized' : `Updated ${age}s ago` }));
+      if (state.uiActionOutbox.length > 0) {
+        topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#60a5fa' }, text: `Queued: ${state.uiActionOutbox.length}` }));
+      }
+      if (Array.isArray(state.pendingCreations) && state.pendingCreations.length > 0) {
+        topbarEl.appendChild(el('button', {
+          className: 'zf-btn warn xs',
+          text: `Pending (${state.pendingCreations.length})`,
+          onClick: () => { state.showPendingModal = true; renderModals(); },
+        }));
+      }
+      topbarEl.appendChild(el('button', {
+        className: 'zf-btn xs',
+        text: 'Refresh Now',
+        onClick: () => queueIdentityAction({ type: 'REFRESH_NOW' }),
+      }));
     }
 
     const pills = el('div', { className: 'zf-pills' });
@@ -3434,11 +3488,35 @@ const ZF_ENTERPRISE = (() => {
         state.identityMode && a.pools?.BOUNDED_CAP_DAILY
           ? el('div', { style: { fontSize: '10.5px', color: '#94a3b8' }, text: `Daily credits: ${a.pools.BOUNDED_CAP_DAILY.remainingCredits ?? '?'}` })
           : null,
+        state.identityMode && Array.isArray(a.models) && a.models.length
+          ? el('div', {
+              style: { fontSize: '10px', color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+              text: `${a.modelsVerified ? 'Models' : 'Hints'}: ${a.models.map((m) => (typeof m === 'string' ? m : (m.title || m.name || ''))).filter(Boolean).join(', ')}`,
+            })
+          : null,
+        state.identityMode && state.cooldowns && (state.cooldowns[a.accountKey] || state.cooldowns[`slot:${a.acct}`])
+          ? el('div', {
+              style: { fontSize: '10px', color: '#f87171' },
+              text: `Cooldown: ${Math.ceil(((state.cooldowns[a.accountKey] || state.cooldowns[`slot:${a.acct}`]).remainingSecs) || 0)}s`,
+            })
+          : null,
         el(
           'div',
           { className: 'zf-acct-row3' },
           countNode,
-          !a.isDasher && !state.identityMode
+          state.identityMode
+            ? el(
+                'div',
+                { className: 'zf-wbtns' },
+                el('button', {
+                  className: 'zf-btn xs primary',
+                  text: '+ New Worker',
+                  disabled: !a.accountKey,
+                  title: 'Queue a new identity-bound worker via local bridge',
+                  onClick: () => { state.newWorkerModalAcct = a.acct; renderModals(); },
+                })
+              )
+            : !a.isDasher
             ? el(
                 'div',
                 { className: 'zf-wbtns' },
@@ -3972,7 +4050,7 @@ const ZF_ENTERPRISE = (() => {
 
     const nowSec = Math.floor(Date.now() / 1000);
     for (const s of list) {
-      const key = slotKeyFor(s.acct, s.convId, s.name);
+      const key = s.storageKey || slotKeyFor(s.acct, s.convId, s.name, s.surface);
       const cssKind = s.kind.replace('+', '-');
       const silentStr = s.lastChangeTs ? fmtDur(nowSec - s.lastChangeTs) : '—';
       const line = statusLineForSession(s, silentStr);
@@ -3987,7 +4065,7 @@ const ZF_ENTERPRISE = (() => {
           el(
             'div',
             { className: 'zf-sess-left' },
-            el('span', { className: 'zf-acct-chip', text: `u/${s.acct}` }),
+            el('span', { className: 'zf-acct-chip', text: state.identityMode ? `${s.surface === 'enterprise' ? 'ENT' : 'CON'} u/${s.acct}` : `u/${s.acct}` }),
             el('span', { className: 'zf-sess-name', text: s.name || (s.convId ? s.convId.slice(0, 8) : 'slot'), title: s.convId || 'No active session' }),
             showProj
               ? el('span', {
@@ -4002,16 +4080,29 @@ const ZF_ENTERPRISE = (() => {
             'div',
             { className: 'zf-sess-right' },
             s.draining ? el('span', { className: 'zf-state-badge zf-st-DRAIN', text: 'Draining' }) : null,
+            Array.isArray(s.artifacts) && s.artifacts.length > 0
+              ? el('span', { className: 'zf-state-badge zf-st-DONE-DL', text: `${s.artifacts.length} file${s.artifacts.length === 1 ? '' : 's'}` })
+              : null,
             el('span', { className: `zf-state-badge zf-st-${cssKind}`, text: s.kind }),
+            state.identityMode && s.convId && s.accountKey && s.kind === 'WORKING'
+              ? el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Abort',
+                  onClick: () => queueIdentityAction({ type: 'ABORT_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              : null,
             s.convId
               ? el('button', {
                   className: 'zf-btn xs',
                   text: 'Inspect',
                   onClick: () => {
                     state.drawerKey = key;
+                    state.confirmReleaseKey = null;
                     renderModals();
-                    pollAllSessions(key).catch(() => {});
-                    fetchSessionFullHistory(key).catch(() => {});
+                    if (!state.identityMode) {
+                      pollAllSessions(key).catch(() => {});
+                      fetchSessionFullHistory(key).catch(() => {});
+                    }
                   },
                 })
               : null
@@ -4125,6 +4216,128 @@ const ZF_ENTERPRISE = (() => {
                     : [])
                 )
               ))
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
+    if (state.showPendingModal) {
+      const ops = Array.isArray(state.pendingCreations) ? state.pendingCreations : [];
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.showPendingModal = false; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700, color: '#fcd34d' }, text: `Pending Creations (${ops.length})` }),
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px' } },
+              el('button', {
+                className: 'zf-btn xs',
+                text: 'Check Remote',
+                onClick: () => queueIdentityAction({ type: 'RECONCILE_INSPECT' }),
+              }),
+              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.showPendingModal = false; renderModals(); } })
+            )
+          ),
+          ...(ops.length === 0
+            ? [el('div', { style: { color: '#6ee7b7', fontSize: '12px' }, text: 'No unresolved operations.' })]
+            : ops.map((op) =>
+                el(
+                  'div',
+                  { className: 'zf-gap-item' },
+                  el(
+                    'div',
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+                    el('span', { style: { fontSize: '11.5px', fontWeight: 700, color: '#e2e8f0' },
+                      text: `${op.name || '?'} · u/${op.acct ?? '?'} (${op.surface || '?'}) · ${op.kind || 'create'} [${op.status || '?'}]` }),
+                    el('button', {
+                      className: 'zf-btn xs warn',
+                      text: 'Mark Failed / Clear',
+                      onClick: () => queueIdentityAction({ type: 'RECONCILE_CLEAR', operationId: op.operationId }),
+                    })
+                  ),
+                  el('div', { style: { fontSize: '10.5px', color: '#94a3b8' },
+                    text: `op=${op.operationId || '?'} · error=${op.error || 'none'} · taskId=${op.taskId || 'none'}` })
+                )
+              ))
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
+    if (state.newWorkerModalAcct !== null && state.accounts[state.newWorkerModalAcct]) {
+      const a = state.accounts[state.newWorkerModalAcct];
+      const enterprise = a.surface === 'enterprise';
+      const verified = Array.isArray(a.models) ? a.models.map((m) => (typeof m === 'string' ? m : (m.title || m.name || ''))).filter(Boolean) : [];
+      const modelSel = el('select', { className: 'zf-select' },
+        ...(verified.length ? verified : ['4 Neon', '4 Hydrogen', 'Auto']).map((m) => el('option', { value: m, text: m }))
+      );
+      const effortSel = el('select', { className: 'zf-select' },
+        el('option', { value: 'high', text: 'high' }),
+        el('option', { value: 'medium', text: 'medium' }),
+        el('option', { value: 'low', text: 'low' })
+      );
+      const approvalSel = el('select', { className: 'zf-select' },
+        el('option', { value: 'ASK', text: 'ASK (default)' }),
+        el('option', { value: 'AUTO', text: 'AUTO' }),
+        el('option', { value: 'ALWAYS_APPROVE', text: 'ALWAYS_APPROVE' })
+      );
+      const projectIn = el('input', { className: 'zf-input', placeholder: 'Project name (e.g. demo)', value: '' });
+      const nameIn = el('input', { className: 'zf-input', placeholder: 'Optional worker name', value: '' });
+      const promptIn = el('textarea', {
+        className: 'zf-input',
+        placeholder: 'Task prompt for the new identity-bound worker…',
+        style: { width: '100%', minHeight: '96px', resize: 'vertical' },
+      });
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.newWorkerModalAcct = null; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700 }, text: `New Worker · ${enterprise ? 'Enterprise' : 'Consumer'} u/${a.acct}` }),
+            el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.newWorkerModalAcct = null; renderModals(); } })
+          ),
+          el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            modelSel, effortSel, enterprise ? approvalSel : null, projectIn, nameIn
+          ),
+          promptIn,
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            el('button', { className: 'zf-btn', text: 'Cancel', onClick: () => { state.newWorkerModalAcct = null; renderModals(); } }),
+            el('button', {
+              className: 'zf-btn primary',
+              text: 'Launch Worker',
+              onClick: () => {
+                const ptxt = String(promptIn.value || '').trim();
+                if (!ptxt) { addLog('warn', 'Enter a prompt before launching.'); return; }
+                queueIdentityAction({
+                  type: 'NEW_WORKER',
+                  acct: a.acct,
+                  accountKey: a.accountKey,
+                  model: modelSel.value,
+                  effort: effortSel.value,
+                  approval: enterprise ? approvalSel.value : undefined,
+                  project: String(projectIn.value || '').trim() || undefined,
+                  name: String(nameIn.value || '').trim() || undefined,
+                  prompt: ptxt,
+                });
+                state.newWorkerModalAcct = null;
+                renderModals();
+              },
+            })
+          )
         )
       );
       modalLayerEl.appendChild(overlay);
@@ -4280,9 +4493,147 @@ const ZF_ENTERPRISE = (() => {
         renderModals();
       };
 
+      const identityControls = [];
+      if (state.identityMode && s.accountKey && s.convId) {
+        const isConfirmingRelease = state.confirmReleaseKey === drawerKeySnap;
+        const followIn = el('input', {
+          className: 'zf-input',
+          placeholder: 'Send follow-up prompt (preserves task context)…',
+          style: { flex: '1', minWidth: '220px' },
+        });
+        identityControls.push(
+          el(
+            'div',
+            { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', flexShrink: '0', paddingBottom: '6px', borderBottom: '1px solid #1f2937' } },
+            el('button', {
+              className: 'zf-btn xs primary',
+              text: 'Fetch Full Result',
+              onClick: () => queueIdentityAction({ type: 'FETCH_RESULT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+            }),
+            s.kind === 'WORKING'
+              ? el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Abort',
+                  onClick: () => queueIdentityAction({ type: 'ABORT_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              : null,
+            el('button', {
+              className: isConfirmingRelease ? 'zf-btn xs warn' : 'zf-btn xs',
+              text: isConfirmingRelease ? 'Confirm Release' : 'Release',
+              onClick: () => {
+                if (!isConfirmingRelease) { state.confirmReleaseKey = drawerKeySnap; renderModals(); return; }
+                state.confirmReleaseKey = null;
+                queueIdentityAction({ type: 'RELEASE_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId });
+              },
+            }),
+            s.completeness
+              ? el('span', { className: 'zf-hist-tag', text: `${s.resultSource || 'result'} · ${s.completeness}` })
+              : null
+          )
+        );
+        if (s.respFull) {
+          identityControls.push(
+            el('pre', { className: 'zf-pre', style: { maxHeight: '180px', flexShrink: '0' }, text: String(s.respFull) })
+          );
+        }
+        const artList = Array.isArray(s.artifacts) ? s.artifacts : [];
+        if (artList.length > 0) {
+          identityControls.push(
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', flexShrink: '0' } },
+              el('span', { style: { fontSize: '11px', color: '#94a3b8' }, text: 'Artifacts:' }),
+              ...artList.map((art) =>
+                el('button', {
+                  className: 'zf-btn xs',
+                  text: `Download ${art.name || art.path || 'file'}`,
+                  onClick: () => queueIdentityAction({
+                    type: 'DOWNLOAD_ARTIFACT', acct: s.acct, accountKey: s.accountKey,
+                    name: s.name, convId: s.convId, artifactPath: art.path || undefined,
+                  }),
+                })
+              )
+            )
+          );
+        } else if (Array.isArray(s.dlUrls) && s.dlUrls.length > 0) {
+          identityControls.push(
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', flexShrink: '0' } },
+              el('button', {
+                className: 'zf-btn xs',
+                text: `Download Latest Deliverable`,
+                onClick: () => queueIdentityAction({ type: 'DOWNLOAD_ARTIFACT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+              })
+            )
+          );
+        }
+        if (s.kind === 'APPROVAL') {
+          if (s.surface === 'enterprise') {
+            identityControls.push(
+              el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexShrink: '0' } },
+                el('span', { style: { fontSize: '11px', color: '#fb923c' }, text: 'Enterprise requires approval before continuing.' }),
+                el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Approve Enterprise Action',
+                  onClick: () => queueIdentityAction({ type: 'CONFIRM_APPROVAL', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              )
+            );
+          } else {
+            const card = state.approvalCards[drawerKeySnap];
+            identityControls.push(
+              el('div', { className: 'zf-gap-item', style: { flexShrink: '0' } },
+                el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+                  el('span', { style: { fontSize: '11px', color: '#fb923c', fontWeight: 700 }, text: 'Consumer Approval Card (explicit review required)' }),
+                  el('button', {
+                    className: 'zf-btn xs',
+                    text: 'Inspect Approval Card',
+                    onClick: () => queueIdentityAction({ type: 'INSPECT_APPROVAL_CARD', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                  })
+                ),
+                card ? el('div', { style: { fontSize: '11px', color: '#e2e8f0', marginTop: '4px' }, text: `${card.header || ''} — ${card.body || ''}` }) : null,
+                card ? el('div', { style: { fontSize: '10px', color: '#64748b' }, text: `fingerprint: ${card.fingerprint || '?'} · Verify action before clicking` }) : null,
+                card && Array.isArray(card.actions)
+                  ? el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' } },
+                      ...card.actions.map((act, idx) =>
+                        el('button', {
+                          className: 'zf-btn xs warn',
+                          text: `[${idx}] ${act.label || 'Action'}`,
+                          onClick: () => queueIdentityAction({
+                            type: 'CONFIRM_APPROVAL', acct: s.acct, accountKey: s.accountKey,
+                            name: s.name, convId: s.convId, fingerprint: card.fingerprint, actionIndex: idx,
+                          }),
+                        })
+                      )
+                    )
+                  : null
+              )
+            );
+          }
+        }
+        if (s.kind !== 'WORKING') {
+          identityControls.push(
+            el('div', { style: { display: 'flex', gap: '6px', flexShrink: '0' } },
+              followIn,
+              el('button', {
+                className: 'zf-btn xs primary',
+                text: 'Send Follow-up',
+                onClick: () => {
+                  const txt = String(followIn.value || '').trim();
+                  if (!txt) return;
+                  followIn.value = '';
+                  queueIdentityAction({ type: 'FOLLOWUP_PROMPT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId, prompt: txt });
+                },
+              })
+            )
+          );
+        }
+      }
+
       const overlay = el(
         'div',
-        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; state.confirmReleaseKey = null; renderModals(); } } },
         el(
           'div',
           { className: 'zf-modal inspect' },
@@ -4297,8 +4648,12 @@ const ZF_ENTERPRISE = (() => {
                 className: 'zf-btn xs',
                 text: 'Refresh History',
                 onClick: () => {
-                  pollAllSessions(drawerKeySnap).catch(() => {});
-                  fetchSessionFullHistory(drawerKeySnap).catch(() => {});
+                  if (state.identityMode) {
+                    queueIdentityAction({ type: 'FETCH_RESULT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId });
+                  } else {
+                    pollAllSessions(drawerKeySnap).catch(() => {});
+                    fetchSessionFullHistory(drawerKeySnap).catch(() => {});
+                  }
                 },
               }),
               el('button', {
@@ -4306,13 +4661,14 @@ const ZF_ENTERPRISE = (() => {
                 text: 'Copy ID',
                 onClick: () => { try { navigator.clipboard.writeText(s.convId); addLog('info', `Copied ${s.convId}`); } catch (_) {} },
               }),
-              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.drawerKey = null; renderModals(); } })
+              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.drawerKey = null; state.confirmReleaseKey = null; renderModals(); } })
             )
           ),
           el('div', {
             style: { fontSize: '11.5px', color: '#94a3b8', flexShrink: '0' },
             text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · Turns: ${turnItems.length} · Total Steps: ${cumulativeSteps} · Actions: ${actionItems.length} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
+          ...identityControls,
           el('div', {
             className: 'zf-section-title',
             style: { flexShrink: '0' },
@@ -4652,6 +5008,10 @@ const ZF_ENTERPRISE = (() => {
             respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
             zipNames: Array.isArray(it.zipNames) ? it.zipNames : [],
+            artifacts: Array.isArray(it.artifacts) ? it.artifacts : [],
+            completeness: it.completeness || null,
+            resultSource: it.resultSource || null,
+            accountKey: it.accountKey || null,
             tsSec: it.tsSec || null,
             lastChangeTs: Number(it.lastChangeTs || nowSec),
             firstSeenTs: Number(it.firstSeenTs || nowSec),
@@ -4742,6 +5102,10 @@ const ZF_ENTERPRISE = (() => {
                 if (Array.isArray(it.zipNames) && (it.zipNames.length > 0 || isAcked)) {
                   s.zipNames = it.zipNames;
                 }
+                if (Array.isArray(it.artifacts)) s.artifacts = it.artifacts;
+                if (it.completeness) s.completeness = it.completeness;
+                if (it.resultSource) s.resultSource = it.resultSource;
+                if (it.accountKey) s.accountKey = it.accountKey;
               }
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
@@ -4809,14 +5173,58 @@ const ZF_ENTERPRISE = (() => {
         state.accounts[acct] = {acct, surface:row.surface, accountKey:row.accountKey || null,
           planLabel:enterprise ? 'Enterprise' : (row.subscriptionTier ? `${row.subscriptionTier} · plan unknown` : 'Unknown'),
           tier:row.subscriptionTier || null, isDasher:false, hasPools:Object.keys(pools).length > 0, pools,
+          models:Array.isArray(row.models) ? row.models : [], modelsVerified:Boolean(row.modelsVerified),
+          capabilities:row.capabilities && typeof row.capabilities === 'object' ? row.capabilities : {},
           quotaNote:enterprise ? 'Remaining quota unknown' : '', targetWorkers:acctSessions(acct).length,
           lastQuotaTs:Date.now(), err:row.ok ? null : (row.error || 'unavailable')};
       }
+      if (Array.isArray(snapshot.pendingCreations)) state.pendingCreations = snapshot.pendingCreations;
+      if (snapshot.cooldowns && typeof snapshot.cooldowns === 'object') state.cooldowns = snapshot.cooldowns;
+      if (snapshot.bridgeActive === true) state.uiBridgeLastSeenTs = Date.now();
       if (snapshot.resources && typeof snapshot.resources === 'object') state.resources = snapshot.resources;
       state.lastQuotaPollTs = Date.now();
       persistState(); renderAll();
       return {ok:true, accounts:Object.keys(state.accounts).length, sessions:Object.keys(state.sessions).length,
         ambiguousSlots:Object.values(counts).filter(n => n > 1).length};
+    },
+    drainUiActions: () => {
+      if (!state.identityMode) return [];
+      state.uiBridgeLastSeenTs = Date.now();
+      if (!Array.isArray(state.uiActionOutbox) || !state.uiActionOutbox.length) return [];
+      const batch = state.uiActionOutbox.splice(0, state.uiActionOutbox.length);
+      for (const item of batch) {
+        state.uiActionResults[item.actionId] = {status:'in_flight', type:item.type, ts:Date.now()};
+      }
+      return batch;
+    },
+    applyUiActionResult: (actionId, result) => {
+      if (!actionId || !result || typeof result !== 'object') return {ok:false};
+      state.uiBridgeLastSeenTs = Date.now();
+      state.uiActionResults[actionId] = {status:result.ok ? 'done' : 'error', ts:Date.now(), result};
+      const wKey = Object.keys(state.sessions).find((k) => {
+        const s = state.sessions[k];
+        return s && result.convId && String(s.convId) === String(result.convId) &&
+          (!result.acct && result.acct !== 0 ? true : Number(s.acct) === Number(result.acct));
+      });
+      if (result.type === 'INSPECT_APPROVAL_CARD' && result.ok && result.card && wKey) {
+        state.approvalCards[wKey] = result.card;
+      }
+      if (result.type === 'FETCH_RESULT' && result.ok && wKey) {
+        const s = state.sessions[wKey];
+        if (typeof result.respFull === 'string') s.respFull = result.respFull;
+        if (Array.isArray(result.artifacts)) s.artifacts = result.artifacts;
+        if (result.completeness) s.completeness = result.completeness;
+        if (result.resultSource) s.resultSource = result.resultSource;
+      }
+      if (result.type === 'RECONCILE_INSPECT' && Array.isArray(result.pending)) {
+        state.pendingCreations = result.pending;
+      }
+      const msg = result.ok
+        ? `${result.type || 'Action'} succeeded${result.name || result.worker ? ' on ' + (result.name || result.worker) : ''}${result.deduplicated ? ' (dedup)' : ''}.`
+        : `${result.type || 'Action'} failed: ${result.error || 'unknown'}`;
+      addLog(result.ok ? 'ok' : 'warn', msg);
+      renderAll();
+      return {ok:true};
     },
     updateResources: (resObj) => {
       if (resObj && typeof resObj === 'object') {

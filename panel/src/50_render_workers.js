@@ -317,7 +317,7 @@
 
     const nowSec = Math.floor(Date.now() / 1000);
     for (const s of list) {
-      const key = slotKeyFor(s.acct, s.convId, s.name);
+      const key = s.storageKey || slotKeyFor(s.acct, s.convId, s.name, s.surface);
       const cssKind = s.kind.replace('+', '-');
       const silentStr = s.lastChangeTs ? fmtDur(nowSec - s.lastChangeTs) : '—';
       const line = statusLineForSession(s, silentStr);
@@ -332,7 +332,7 @@
           el(
             'div',
             { className: 'zf-sess-left' },
-            el('span', { className: 'zf-acct-chip', text: `u/${s.acct}` }),
+            el('span', { className: 'zf-acct-chip', text: state.identityMode ? `${s.surface === 'enterprise' ? 'ENT' : 'CON'} u/${s.acct}` : `u/${s.acct}` }),
             el('span', { className: 'zf-sess-name', text: s.name || (s.convId ? s.convId.slice(0, 8) : 'slot'), title: s.convId || 'No active session' }),
             showProj
               ? el('span', {
@@ -347,16 +347,29 @@
             'div',
             { className: 'zf-sess-right' },
             s.draining ? el('span', { className: 'zf-state-badge zf-st-DRAIN', text: 'Draining' }) : null,
+            Array.isArray(s.artifacts) && s.artifacts.length > 0
+              ? el('span', { className: 'zf-state-badge zf-st-DONE-DL', text: `${s.artifacts.length} file${s.artifacts.length === 1 ? '' : 's'}` })
+              : null,
             el('span', { className: `zf-state-badge zf-st-${cssKind}`, text: s.kind }),
+            state.identityMode && s.convId && s.accountKey && s.kind === 'WORKING'
+              ? el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Abort',
+                  onClick: () => queueIdentityAction({ type: 'ABORT_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              : null,
             s.convId
               ? el('button', {
                   className: 'zf-btn xs',
                   text: 'Inspect',
                   onClick: () => {
                     state.drawerKey = key;
+                    state.confirmReleaseKey = null;
                     renderModals();
-                    pollAllSessions(key).catch(() => {});
-                    fetchSessionFullHistory(key).catch(() => {});
+                    if (!state.identityMode) {
+                      pollAllSessions(key).catch(() => {});
+                      fetchSessionFullHistory(key).catch(() => {});
+                    }
                   },
                 })
               : null

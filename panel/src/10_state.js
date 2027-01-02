@@ -52,10 +52,45 @@
     drawerKey: null,
     inspectResourceWorker: null,
     showGapsModal: false,
+    newWorkerModalAcct: null,
+    showPendingModal: false,
+    pendingCreations: [],
+    cooldowns: {},
+    approvalCards: {},
+    confirmReleaseKey: null,
+    uiActionOutbox: [],
+    uiActionResults: {},
+    uiBridgeLastSeenTs: 0,
     runnerWin: null,
     destroyed: false,
     timers: [],
   };
+
+  function queueIdentityAction(spec) {
+    if (!state.identityMode || !spec || typeof spec !== 'object' || !spec.type) return null;
+    const dedupKey = spec.convId ? `${spec.type}|${spec.accountKey || ''}|${spec.convId}` : null;
+    if (dedupKey) {
+      const dup = state.uiActionOutbox.find((a) => `${a.type}|${a.accountKey || ''}|${a.convId || ''}` === dedupKey);
+      if (dup) {
+        addLog('warn', `Action ${spec.type} already queued for ${spec.name || spec.convId}.`);
+        return dup.actionId;
+      }
+    }
+    const rawId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(16)}_${Math.random().toString(36).slice(2, 12)}`;
+    const actionId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48);
+    const item = { actionId, createdTs: Date.now(), ...spec };
+    state.uiActionOutbox.push(item);
+    state.uiActionResults[actionId] = { status: 'pending', type: spec.type, ts: Date.now() };
+    const bridgeAlive = state.uiBridgeLastSeenTs > 0 && (Date.now() - state.uiBridgeLastSeenTs) < 15000;
+    addLog(bridgeAlive ? 'info' : 'warn',
+      bridgeAlive
+        ? `Queued ${spec.type}${spec.name ? ' for ' + spec.name : ''} via local bridge.`
+        : `Queued ${spec.type} — start "python3 gemini_panel.py watch-dashboard" to execute.`);
+    renderAll();
+    return actionId;
+  }
 
   // Purge any persisted phantom duplicate accounts (e.g., u/9..u/15 fallback clones of u/0)
   (() => {

@@ -307,6 +307,10 @@
             respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
             zipNames: Array.isArray(it.zipNames) ? it.zipNames : [],
+            artifacts: Array.isArray(it.artifacts) ? it.artifacts : [],
+            completeness: it.completeness || null,
+            resultSource: it.resultSource || null,
+            accountKey: it.accountKey || null,
             tsSec: it.tsSec || null,
             lastChangeTs: Number(it.lastChangeTs || nowSec),
             firstSeenTs: Number(it.firstSeenTs || nowSec),
@@ -397,6 +401,10 @@
                 if (Array.isArray(it.zipNames) && (it.zipNames.length > 0 || isAcked)) {
                   s.zipNames = it.zipNames;
                 }
+                if (Array.isArray(it.artifacts)) s.artifacts = it.artifacts;
+                if (it.completeness) s.completeness = it.completeness;
+                if (it.resultSource) s.resultSource = it.resultSource;
+                if (it.accountKey) s.accountKey = it.accountKey;
               }
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
@@ -464,14 +472,58 @@
         state.accounts[acct] = {acct, surface:row.surface, accountKey:row.accountKey || null,
           planLabel:enterprise ? 'Enterprise' : (row.subscriptionTier ? `${row.subscriptionTier} · plan unknown` : 'Unknown'),
           tier:row.subscriptionTier || null, isDasher:false, hasPools:Object.keys(pools).length > 0, pools,
+          models:Array.isArray(row.models) ? row.models : [], modelsVerified:Boolean(row.modelsVerified),
+          capabilities:row.capabilities && typeof row.capabilities === 'object' ? row.capabilities : {},
           quotaNote:enterprise ? 'Remaining quota unknown' : '', targetWorkers:acctSessions(acct).length,
           lastQuotaTs:Date.now(), err:row.ok ? null : (row.error || 'unavailable')};
       }
+      if (Array.isArray(snapshot.pendingCreations)) state.pendingCreations = snapshot.pendingCreations;
+      if (snapshot.cooldowns && typeof snapshot.cooldowns === 'object') state.cooldowns = snapshot.cooldowns;
+      if (snapshot.bridgeActive === true) state.uiBridgeLastSeenTs = Date.now();
       if (snapshot.resources && typeof snapshot.resources === 'object') state.resources = snapshot.resources;
       state.lastQuotaPollTs = Date.now();
       persistState(); renderAll();
       return {ok:true, accounts:Object.keys(state.accounts).length, sessions:Object.keys(state.sessions).length,
         ambiguousSlots:Object.values(counts).filter(n => n > 1).length};
+    },
+    drainUiActions: () => {
+      if (!state.identityMode) return [];
+      state.uiBridgeLastSeenTs = Date.now();
+      if (!Array.isArray(state.uiActionOutbox) || !state.uiActionOutbox.length) return [];
+      const batch = state.uiActionOutbox.splice(0, state.uiActionOutbox.length);
+      for (const item of batch) {
+        state.uiActionResults[item.actionId] = {status:'in_flight', type:item.type, ts:Date.now()};
+      }
+      return batch;
+    },
+    applyUiActionResult: (actionId, result) => {
+      if (!actionId || !result || typeof result !== 'object') return {ok:false};
+      state.uiBridgeLastSeenTs = Date.now();
+      state.uiActionResults[actionId] = {status:result.ok ? 'done' : 'error', ts:Date.now(), result};
+      const wKey = Object.keys(state.sessions).find((k) => {
+        const s = state.sessions[k];
+        return s && result.convId && String(s.convId) === String(result.convId) &&
+          (!result.acct && result.acct !== 0 ? true : Number(s.acct) === Number(result.acct));
+      });
+      if (result.type === 'INSPECT_APPROVAL_CARD' && result.ok && result.card && wKey) {
+        state.approvalCards[wKey] = result.card;
+      }
+      if (result.type === 'FETCH_RESULT' && result.ok && wKey) {
+        const s = state.sessions[wKey];
+        if (typeof result.respFull === 'string') s.respFull = result.respFull;
+        if (Array.isArray(result.artifacts)) s.artifacts = result.artifacts;
+        if (result.completeness) s.completeness = result.completeness;
+        if (result.resultSource) s.resultSource = result.resultSource;
+      }
+      if (result.type === 'RECONCILE_INSPECT' && Array.isArray(result.pending)) {
+        state.pendingCreations = result.pending;
+      }
+      const msg = result.ok
+        ? `${result.type || 'Action'} succeeded${result.name || result.worker ? ' on ' + (result.name || result.worker) : ''}${result.deduplicated ? ' (dedup)' : ''}.`
+        : `${result.type || 'Action'} failed: ${result.error || 'unknown'}`;
+      addLog(result.ok ? 'ok' : 'warn', msg);
+      renderAll();
+      return {ok:true};
     },
     updateResources: (resObj) => {
       if (resObj && typeof resObj === 'object') {

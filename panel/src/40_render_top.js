@@ -189,10 +189,29 @@
       el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Gemini Fleet' }))
     );
     if (state.identityMode) {
-      topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#fbbf24' }, text: 'Read-only · use Fleet CLI for actions' }));
+      const bridgeOnline = state.uiBridgeLastSeenTs > 0 && (Date.now() - state.uiBridgeLastSeenTs) < 15000;
+      topbarEl.appendChild(el('span', {
+        style: { fontSize: '11px', color: bridgeOnline ? '#4ade80' : '#fbbf24' },
+        text: bridgeOnline ? 'Bridge active' : 'Bridge offline · run watch-dashboard',
+      }));
       const age = state.lastQuotaPollTs ? Math.max(0, Math.floor((Date.now() - state.lastQuotaPollTs) / 1000)) : null;
       topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: age === null || age > 300 ? '#f87171' : '#94a3b8' },
         text: age === null ? 'Not synchronized' : `Updated ${age}s ago` }));
+      if (state.uiActionOutbox.length > 0) {
+        topbarEl.appendChild(el('span', { style: { fontSize: '11px', color: '#60a5fa' }, text: `Queued: ${state.uiActionOutbox.length}` }));
+      }
+      if (Array.isArray(state.pendingCreations) && state.pendingCreations.length > 0) {
+        topbarEl.appendChild(el('button', {
+          className: 'zf-btn warn xs',
+          text: `Pending (${state.pendingCreations.length})`,
+          onClick: () => { state.showPendingModal = true; renderModals(); },
+        }));
+      }
+      topbarEl.appendChild(el('button', {
+        className: 'zf-btn xs',
+        text: 'Refresh Now',
+        onClick: () => queueIdentityAction({ type: 'REFRESH_NOW' }),
+      }));
     }
 
     const pills = el('div', { className: 'zf-pills' });
@@ -347,11 +366,35 @@
         state.identityMode && a.pools?.BOUNDED_CAP_DAILY
           ? el('div', { style: { fontSize: '10.5px', color: '#94a3b8' }, text: `Daily credits: ${a.pools.BOUNDED_CAP_DAILY.remainingCredits ?? '?'}` })
           : null,
+        state.identityMode && Array.isArray(a.models) && a.models.length
+          ? el('div', {
+              style: { fontSize: '10px', color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+              text: `${a.modelsVerified ? 'Models' : 'Hints'}: ${a.models.map((m) => (typeof m === 'string' ? m : (m.title || m.name || ''))).filter(Boolean).join(', ')}`,
+            })
+          : null,
+        state.identityMode && state.cooldowns && (state.cooldowns[a.accountKey] || state.cooldowns[`slot:${a.acct}`])
+          ? el('div', {
+              style: { fontSize: '10px', color: '#f87171' },
+              text: `Cooldown: ${Math.ceil(((state.cooldowns[a.accountKey] || state.cooldowns[`slot:${a.acct}`]).remainingSecs) || 0)}s`,
+            })
+          : null,
         el(
           'div',
           { className: 'zf-acct-row3' },
           countNode,
-          !a.isDasher && !state.identityMode
+          state.identityMode
+            ? el(
+                'div',
+                { className: 'zf-wbtns' },
+                el('button', {
+                  className: 'zf-btn xs primary',
+                  text: '+ New Worker',
+                  disabled: !a.accountKey,
+                  title: 'Queue a new identity-bound worker via local bridge',
+                  onClick: () => { state.newWorkerModalAcct = a.acct; renderModals(); },
+                })
+              )
+            : !a.isDasher
             ? el(
                 'div',
                 { className: 'zf-wbtns' },

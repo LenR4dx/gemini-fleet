@@ -87,6 +87,128 @@
       return;
     }
 
+    if (state.showPendingModal) {
+      const ops = Array.isArray(state.pendingCreations) ? state.pendingCreations : [];
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.showPendingModal = false; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700, color: '#fcd34d' }, text: `Pending Creations (${ops.length})` }),
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px' } },
+              el('button', {
+                className: 'zf-btn xs',
+                text: 'Check Remote',
+                onClick: () => queueIdentityAction({ type: 'RECONCILE_INSPECT' }),
+              }),
+              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.showPendingModal = false; renderModals(); } })
+            )
+          ),
+          ...(ops.length === 0
+            ? [el('div', { style: { color: '#6ee7b7', fontSize: '12px' }, text: 'No unresolved operations.' })]
+            : ops.map((op) =>
+                el(
+                  'div',
+                  { className: 'zf-gap-item' },
+                  el(
+                    'div',
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+                    el('span', { style: { fontSize: '11.5px', fontWeight: 700, color: '#e2e8f0' },
+                      text: `${op.name || '?'} · u/${op.acct ?? '?'} (${op.surface || '?'}) · ${op.kind || 'create'} [${op.status || '?'}]` }),
+                    el('button', {
+                      className: 'zf-btn xs warn',
+                      text: 'Mark Failed / Clear',
+                      onClick: () => queueIdentityAction({ type: 'RECONCILE_CLEAR', operationId: op.operationId }),
+                    })
+                  ),
+                  el('div', { style: { fontSize: '10.5px', color: '#94a3b8' },
+                    text: `op=${op.operationId || '?'} · error=${op.error || 'none'} · taskId=${op.taskId || 'none'}` })
+                )
+              ))
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
+    if (state.newWorkerModalAcct !== null && state.accounts[state.newWorkerModalAcct]) {
+      const a = state.accounts[state.newWorkerModalAcct];
+      const enterprise = a.surface === 'enterprise';
+      const verified = Array.isArray(a.models) ? a.models.map((m) => (typeof m === 'string' ? m : (m.title || m.name || ''))).filter(Boolean) : [];
+      const modelSel = el('select', { className: 'zf-select' },
+        ...(verified.length ? verified : ['4 Neon', '4 Hydrogen', 'Auto']).map((m) => el('option', { value: m, text: m }))
+      );
+      const effortSel = el('select', { className: 'zf-select' },
+        el('option', { value: 'high', text: 'high' }),
+        el('option', { value: 'medium', text: 'medium' }),
+        el('option', { value: 'low', text: 'low' })
+      );
+      const approvalSel = el('select', { className: 'zf-select' },
+        el('option', { value: 'ASK', text: 'ASK (default)' }),
+        el('option', { value: 'AUTO', text: 'AUTO' }),
+        el('option', { value: 'ALWAYS_APPROVE', text: 'ALWAYS_APPROVE' })
+      );
+      const projectIn = el('input', { className: 'zf-input', placeholder: 'Project name (e.g. demo)', value: '' });
+      const nameIn = el('input', { className: 'zf-input', placeholder: 'Optional worker name', value: '' });
+      const promptIn = el('textarea', {
+        className: 'zf-input',
+        placeholder: 'Task prompt for the new identity-bound worker…',
+        style: { width: '100%', minHeight: '96px', resize: 'vertical' },
+      });
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.newWorkerModalAcct = null; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700 }, text: `New Worker · ${enterprise ? 'Enterprise' : 'Consumer'} u/${a.acct}` }),
+            el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.newWorkerModalAcct = null; renderModals(); } })
+          ),
+          el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            modelSel, effortSel, enterprise ? approvalSel : null, projectIn, nameIn
+          ),
+          promptIn,
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            el('button', { className: 'zf-btn', text: 'Cancel', onClick: () => { state.newWorkerModalAcct = null; renderModals(); } }),
+            el('button', {
+              className: 'zf-btn primary',
+              text: 'Launch Worker',
+              onClick: () => {
+                const ptxt = String(promptIn.value || '').trim();
+                if (!ptxt) { addLog('warn', 'Enter a prompt before launching.'); return; }
+                queueIdentityAction({
+                  type: 'NEW_WORKER',
+                  acct: a.acct,
+                  accountKey: a.accountKey,
+                  model: modelSel.value,
+                  effort: effortSel.value,
+                  approval: enterprise ? approvalSel.value : undefined,
+                  project: String(projectIn.value || '').trim() || undefined,
+                  name: String(nameIn.value || '').trim() || undefined,
+                  prompt: ptxt,
+                });
+                state.newWorkerModalAcct = null;
+                renderModals();
+              },
+            })
+          )
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
     if (state.inspectResourceWorker) {
       const w = state.inspectResourceWorker;
       const overlay = el(
@@ -236,9 +358,147 @@
         renderModals();
       };
 
+      const identityControls = [];
+      if (state.identityMode && s.accountKey && s.convId) {
+        const isConfirmingRelease = state.confirmReleaseKey === drawerKeySnap;
+        const followIn = el('input', {
+          className: 'zf-input',
+          placeholder: 'Send follow-up prompt (preserves task context)…',
+          style: { flex: '1', minWidth: '220px' },
+        });
+        identityControls.push(
+          el(
+            'div',
+            { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', flexShrink: '0', paddingBottom: '6px', borderBottom: '1px solid #1f2937' } },
+            el('button', {
+              className: 'zf-btn xs primary',
+              text: 'Fetch Full Result',
+              onClick: () => queueIdentityAction({ type: 'FETCH_RESULT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+            }),
+            s.kind === 'WORKING'
+              ? el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Abort',
+                  onClick: () => queueIdentityAction({ type: 'ABORT_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              : null,
+            el('button', {
+              className: isConfirmingRelease ? 'zf-btn xs warn' : 'zf-btn xs',
+              text: isConfirmingRelease ? 'Confirm Release' : 'Release',
+              onClick: () => {
+                if (!isConfirmingRelease) { state.confirmReleaseKey = drawerKeySnap; renderModals(); return; }
+                state.confirmReleaseKey = null;
+                queueIdentityAction({ type: 'RELEASE_WORKER', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId });
+              },
+            }),
+            s.completeness
+              ? el('span', { className: 'zf-hist-tag', text: `${s.resultSource || 'result'} · ${s.completeness}` })
+              : null
+          )
+        );
+        if (s.respFull) {
+          identityControls.push(
+            el('pre', { className: 'zf-pre', style: { maxHeight: '180px', flexShrink: '0' }, text: String(s.respFull) })
+          );
+        }
+        const artList = Array.isArray(s.artifacts) ? s.artifacts : [];
+        if (artList.length > 0) {
+          identityControls.push(
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', flexShrink: '0' } },
+              el('span', { style: { fontSize: '11px', color: '#94a3b8' }, text: 'Artifacts:' }),
+              ...artList.map((art) =>
+                el('button', {
+                  className: 'zf-btn xs',
+                  text: `Download ${art.name || art.path || 'file'}`,
+                  onClick: () => queueIdentityAction({
+                    type: 'DOWNLOAD_ARTIFACT', acct: s.acct, accountKey: s.accountKey,
+                    name: s.name, convId: s.convId, artifactPath: art.path || undefined,
+                  }),
+                })
+              )
+            )
+          );
+        } else if (Array.isArray(s.dlUrls) && s.dlUrls.length > 0) {
+          identityControls.push(
+            el(
+              'div',
+              { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', flexShrink: '0' } },
+              el('button', {
+                className: 'zf-btn xs',
+                text: `Download Latest Deliverable`,
+                onClick: () => queueIdentityAction({ type: 'DOWNLOAD_ARTIFACT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+              })
+            )
+          );
+        }
+        if (s.kind === 'APPROVAL') {
+          if (s.surface === 'enterprise') {
+            identityControls.push(
+              el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexShrink: '0' } },
+                el('span', { style: { fontSize: '11px', color: '#fb923c' }, text: 'Enterprise requires approval before continuing.' }),
+                el('button', {
+                  className: 'zf-btn xs warn',
+                  text: 'Approve Enterprise Action',
+                  onClick: () => queueIdentityAction({ type: 'CONFIRM_APPROVAL', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                })
+              )
+            );
+          } else {
+            const card = state.approvalCards[drawerKeySnap];
+            identityControls.push(
+              el('div', { className: 'zf-gap-item', style: { flexShrink: '0' } },
+                el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+                  el('span', { style: { fontSize: '11px', color: '#fb923c', fontWeight: 700 }, text: 'Consumer Approval Card (explicit review required)' }),
+                  el('button', {
+                    className: 'zf-btn xs',
+                    text: 'Inspect Approval Card',
+                    onClick: () => queueIdentityAction({ type: 'INSPECT_APPROVAL_CARD', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId }),
+                  })
+                ),
+                card ? el('div', { style: { fontSize: '11px', color: '#e2e8f0', marginTop: '4px' }, text: `${card.header || ''} — ${card.body || ''}` }) : null,
+                card ? el('div', { style: { fontSize: '10px', color: '#64748b' }, text: `fingerprint: ${card.fingerprint || '?'} · Verify action before clicking` }) : null,
+                card && Array.isArray(card.actions)
+                  ? el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' } },
+                      ...card.actions.map((act, idx) =>
+                        el('button', {
+                          className: 'zf-btn xs warn',
+                          text: `[${idx}] ${act.label || 'Action'}`,
+                          onClick: () => queueIdentityAction({
+                            type: 'CONFIRM_APPROVAL', acct: s.acct, accountKey: s.accountKey,
+                            name: s.name, convId: s.convId, fingerprint: card.fingerprint, actionIndex: idx,
+                          }),
+                        })
+                      )
+                    )
+                  : null
+              )
+            );
+          }
+        }
+        if (s.kind !== 'WORKING') {
+          identityControls.push(
+            el('div', { style: { display: 'flex', gap: '6px', flexShrink: '0' } },
+              followIn,
+              el('button', {
+                className: 'zf-btn xs primary',
+                text: 'Send Follow-up',
+                onClick: () => {
+                  const txt = String(followIn.value || '').trim();
+                  if (!txt) return;
+                  followIn.value = '';
+                  queueIdentityAction({ type: 'FOLLOWUP_PROMPT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId, prompt: txt });
+                },
+              })
+            )
+          );
+        }
+      }
+
       const overlay = el(
         'div',
-        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; state.confirmReleaseKey = null; renderModals(); } } },
         el(
           'div',
           { className: 'zf-modal inspect' },
@@ -253,8 +513,12 @@
                 className: 'zf-btn xs',
                 text: 'Refresh History',
                 onClick: () => {
-                  pollAllSessions(drawerKeySnap).catch(() => {});
-                  fetchSessionFullHistory(drawerKeySnap).catch(() => {});
+                  if (state.identityMode) {
+                    queueIdentityAction({ type: 'FETCH_RESULT', acct: s.acct, accountKey: s.accountKey, name: s.name, convId: s.convId });
+                  } else {
+                    pollAllSessions(drawerKeySnap).catch(() => {});
+                    fetchSessionFullHistory(drawerKeySnap).catch(() => {});
+                  }
                 },
               }),
               el('button', {
@@ -262,13 +526,14 @@
                 text: 'Copy ID',
                 onClick: () => { try { navigator.clipboard.writeText(s.convId); addLog('info', `Copied ${s.convId}`); } catch (_) {} },
               }),
-              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.drawerKey = null; renderModals(); } })
+              el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.drawerKey = null; state.confirmReleaseKey = null; renderModals(); } })
             )
           ),
           el('div', {
             style: { fontSize: '11.5px', color: '#94a3b8', flexShrink: '0' },
             text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · Turns: ${turnItems.length} · Total Steps: ${cumulativeSteps} · Actions: ${actionItems.length} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
+          ...identityControls,
           el('div', {
             className: 'zf-section-title',
             style: { flexShrink: '0' },
