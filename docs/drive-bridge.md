@@ -57,7 +57,7 @@ Upload input files into the shared folder, then launch a Consumer Web worker men
 
 ```bash
 python3 fleet_resources.py drive upload <folderId> /abs/path/to/input.txt --confirm
-python3 gemini_backend.py new-worker 2 '@Google Drive Read ONLY this exact shared test file and do NOT search or read any other Drive files.
+python3 gemini_backend.py new-worker <consumerSlot> '@Google Drive Read ONLY this exact shared test file and do NOT search or read any other Drive files.
 File name: input.txt
 File ID: <fileId>
 Link: https://drive.google.com/file/d/<fileId>/view' --name drive-worker --project example
@@ -69,7 +69,7 @@ Live validation confirmed a non-owner Consumer Web account with shared `reader` 
 
 - **Extension not enabled:** if Google Workspace is not enabled in Gemini Settings on a Consumer account, Gemini may display a connect/confirmation prompt. Legacy panel auto-actions (`panel/src/30_actions.js`) intentionally deny Drive/Workspace connect dialogs rather than silently authorizing them — enable the extension deliberately in Gemini Settings instead.
 - **Google-native MIME types:** `fleet_resources.py drive download` rejects Google Docs/Sheets/Slides (`google_workspace_native_mime_not_binary`). Use Google Workspace MCP `{docs,sheets,slides}.getText` or export to a binary format first.
-- **Enterprise Web (`slot 0`):** keep Enterprise opt-in (`enterpriseAutoDispatch: false`). It shares the Workspace quota pool with `agy gemini0`, and organization policies may restrict external `@gmail.com` shares.
+- **Enterprise Web:** keep Enterprise opt-in (`enterpriseAutoDispatch: false`). It shares the Workspace quota pool with Antigravity CLI profiles signed into the same Workspace account, and organization policies may restrict external `@gmail.com` shares.
 
 ## Division of responsibilities
 

@@ -14,7 +14,7 @@ Use an existing authenticated Chrome session and your installed dependencies. Do
 ```bash
 python3 gemini_backend.py accounts
 python3 gemini_backend.py capabilities
-python3 gemini_backend.py quota 0 1 2  # replace with discovered local slots
+python3 gemini_backend.py quota  # optionally pass discovered local slots
 python3 fleet_resources.py lane
 python3 fleet_resources.py survey --skip-web
 python3 gemini_backend.py pending-creations
@@ -53,7 +53,7 @@ python3 fleet_resources.py plan --jobs jobs.json
 python3 fleet_resources.py dispatch --jobs jobs.json --project example
 ```
 
-By default, `enterpriseAutoDispatch` is `false` so automatic scheduling prefers AGY CLI and Consumer Web (an isolated A/B test confirmed Enterprise Web and `agy gemini0` share the same Workspace quota pool, while Enterprise agent tasks carry heavier prompt-token overhead). Enterprise Web stays fully supported on demand via `"preferredLane": "enterprise"`, `python3 fleet_resources.py policy --enterprise-auto enable`, or direct `gemini_backend.py` commands. Optional quota reserve floors (`--reserve-weekly`, `--reserve-5h`) keep headroom available for interactive work.
+By default, `enterpriseAutoDispatch` is `false` so automatic scheduling prefers AGY CLI and Consumer Web (Enterprise Web and Antigravity CLI profiles signed into the same Google Workspace account share the same Workspace quota pool, while Enterprise agent tasks carry heavier prompt-token overhead). Enterprise Web stays fully supported on demand via `"preferredLane": "enterprise"`, `python3 fleet_resources.py policy --enterprise-auto enable`, or direct `gemini_backend.py` commands. Optional quota reserve floors (`--reserve-weekly`, `--reserve-5h`) keep headroom available for interactive work.
 
 Direct identity-bound Web worker lifecycle:
 

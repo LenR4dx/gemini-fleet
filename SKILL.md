@@ -14,7 +14,7 @@ Use an existing authenticated browser session and configured profiles; do not re
 ```bash
 python3 "$FLEET_DIR/gemini_backend.py" accounts
 python3 "$FLEET_DIR/gemini_backend.py" capabilities
-python3 "$FLEET_DIR/gemini_backend.py" quota 0 1 2  # replace with discovered slots
+python3 "$FLEET_DIR/gemini_backend.py" quota  # optionally pass discovered slots
 python3 "$FLEET_DIR/fleet_resources.py" lane
 python3 "$FLEET_DIR/fleet_resources.py" survey --skip-web
 python3 "$FLEET_DIR/gemini_backend.py" pending-creations
@@ -24,7 +24,7 @@ Slots are locally bound to salted identities, not permanent Google `authuser` in
 
 ## Plan and delegate
 
-Prefer the heterogeneous scheduler so jobs respect verified models, quotas, active cooldowns, concurrency limits, reserve floors, attachment constraints, and the Consumer launch pacer. By default `enterpriseAutoDispatch` is `false` (Enterprise Web shares the Workspace quota pool with `agy gemini0` and carries heavier prompt overhead); automatic dispatch prefers AGY and Consumer Web while keeping Enterprise available explicitly via `"preferredLane": "enterprise"` or `fleet_resources.py policy --enterprise-auto enable`:
+Prefer the heterogeneous scheduler so jobs respect verified models, quotas, active cooldowns, concurrency limits, reserve floors, attachment constraints, and the Consumer launch pacer. By default `enterpriseAutoDispatch` is `false` (Enterprise Web shares the Workspace quota pool with AGY CLI profiles on the same Workspace account and carries heavier prompt overhead); automatic dispatch prefers AGY and Consumer Web while keeping Enterprise available explicitly via `"preferredLane": "enterprise"` or `fleet_resources.py policy --enterprise-auto enable`:
 
 ```bash
 python3 "$FLEET_DIR/fleet_resources.py" policy
