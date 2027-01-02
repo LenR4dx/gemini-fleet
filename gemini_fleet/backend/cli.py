@@ -201,6 +201,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cap = sub.add_parser("capabilities", help="Report redacted verified models, quotas, capabilities, and Enterprise connectors.")
     sp_cap.add_argument("account_keys", nargs="*", help="Stable account keys; omit to query all discovered accounts")
     sub.add_parser("pending-creations", help="List ambiguous account-bound submissions that require reconciliation.")
+    sp_rc = sub.add_parser("reconcile-creations", help="Inspect or explicitly resolve ambiguous identity-bound operations.")
+    sp_rc.add_argument("--resolve", dest="resolve_op", default=None, help="Operation ID to resolve explicitly")
+    sp_rc.add_argument("--attach", dest="attach_task", default=None, help="Attach a verified remote task ID on the bound account")
+    sp_rc.add_argument("--mark-failed", action="store_true", help="Mark the unresolved operation failed and clear its reservation")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agent cooperative via --project <projName>).")
     sp_w.add_argument("--project", default=argparse.SUPPRESS)
@@ -506,6 +510,16 @@ def main(argv: list[str] | None = None) -> int:
 
         print(json.dumps(list_pending_creations(), indent=2))
         return 0
+    if args.cmd == "reconcile-creations":
+        from ..account_dispatch import reconcile_pending_creations
+
+        out = reconcile_pending_creations(
+            resolve_operation_id=args.resolve_op,
+            attach_task_id=args.attach_task,
+            mark_failed=bool(args.mark_failed),
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))
         return 0

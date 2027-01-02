@@ -34,6 +34,126 @@ def list_pending_creations() -> list[dict[str, Any]]:
         return [dict(op) for op in _read_pending() if op.get("status") in ("in_flight", "unknown")]
 
 
+def reconcile_pending_creations(
+    *,
+    resolve_operation_id: str | None = None,
+    attach_task_id: str | None = None,
+    mark_failed: bool = False,
+) -> dict[str, Any]:
+    """Inspect or explicitly reconcile unresolved identity-bound operations.
+
+    Never auto-attaches or auto-retries. Inspection returns candidate remote tasks
+    not currently tracked locally so a human or orchestrator can decide explicitly.
+    """
+    from .account_tasks import identity_list_convs
+
+    if resolve_operation_id is None:
+        pending = list_pending_creations()
+        if not pending:
+            return {"ok": True, "pending": [], "count": 0, "requiresManualDecision": False}
+        try:
+            inventory = refresh_identity_inventory(include_targets=True)
+            accounts_by_key = {a["accountKey"]: a for a in inventory.get("accounts", []) if a.get("status") == "DISCOVERED"}
+            targets = inventory.get("_targets")
+        except RuntimeError as exc:
+            return {"ok": True, "pending": [{**op, "candidates": [], "inspectError": str(exc), "requiresManualDecision": True}
+                                            for op in pending],
+                    "count": len(pending), "requiresManualDecision": True}
+        with state_lock():
+            tracked_cids = {
+                (str(e.get("accountKey") or ""), str(e.get("convId") or ""))
+                for e in load_sessions_raw()
+                if e.get("convId")
+            }
+        cache: dict[str, list[dict[str, Any]] | str] = {}
+        enriched: list[dict[str, Any]] = []
+        for op in pending:
+            key = str(op.get("accountKey") or "")
+            if key not in accounts_by_key:
+                enriched.append({**op, "candidates": [], "inspectError": "account_target_unavailable", "requiresManualDecision": True})
+                continue
+            if key not in cache:
+                try:
+                    listed = identity_list_convs(accounts_by_key[key], limit=25, targets=targets)
+                    cache[key] = list(listed.get("convs") or []) if listed.get("ok") else str(listed.get("error") or "list_failed")
+                except RuntimeError as exc:
+                    cache[key] = str(exc)
+            entry = cache[key]
+            if isinstance(entry, str):
+                enriched.append({**op, "candidates": [], "inspectError": entry, "requiresManualDecision": True})
+                continue
+            candidates = [
+                c for c in entry
+                if isinstance(c, dict) and c.get("convId") and (key, str(c["convId"])) not in tracked_cids
+            ]
+            enriched.append({**op, "candidates": candidates[:10], "requiresManualDecision": True})
+        return {"ok": True, "pending": enriched, "count": len(enriched), "requiresManualDecision": True}
+
+    if bool(attach_task_id) == bool(mark_failed):
+        return {"ok": False, "error": "choose_either_attach_or_mark_failed"}
+
+    with state_lock():
+        operations = _read_pending()
+        op = next((o for o in operations if o.get("operationId") == resolve_operation_id), None)
+        if op is None:
+            return {"ok": False, "error": "operation_not_found"}
+        if op.get("status") not in ("in_flight", "unknown"):
+            return {"ok": False, "error": "operation_already_resolved", "status": op.get("status")}
+        op_copy = dict(op)
+
+    if mark_failed:
+        with state_lock():
+            operations = _read_pending()
+            op = next((o for o in operations if o.get("operationId") == resolve_operation_id), None)
+            if op is None or op.get("status") not in ("in_flight", "unknown"):
+                return {"ok": False, "error": "operation_state_changed"}
+            op["status"] = "reconciled_failed"
+            op["updatedTs"] = int(time.time())
+            entries = load_sessions_raw()
+            for e in entries:
+                if e.get("pendingOperation") == resolve_operation_id:
+                    e.pop("pendingOperation", None)
+                    e.pop("reservedUntilTs", None)
+                    e.pop("reservedProject", None)
+                    e.pop("leaseToken", None)
+            save_sessions_raw(entries)
+            atomic_write_json(PENDING_CREATIONS_FILE, {"version": 1, "operations": operations})
+        return {"ok": True, "operationId": resolve_operation_id, "status": "reconciled_failed", "name": op_copy.get("name")}
+
+    # Explicit attach mode: confirm task exists remotely on the SAME accountKey before attaching!
+    task_id = str(attach_task_id or "").strip()
+    key = str(op_copy.get("accountKey") or "")
+    try:
+        inventory = refresh_identity_inventory(include_targets=True)
+        account = next((a for a in inventory.get("accounts", []) if a.get("accountKey") == key and a.get("status") == "DISCOVERED"), None)
+        if account is None:
+            return {"ok": False, "error": "account_target_unavailable"}
+        listed = identity_list_convs(account, limit=50, targets=inventory.get("_targets"))
+        if not listed.get("ok"):
+            return {"ok": False, "error": str(listed.get("error") or "remote_verification_failed")}
+        found = next((c for c in listed.get("convs") or [] if str(c.get("convId") or "") == task_id), None)
+        if found is None:
+            return {"ok": False, "error": "task_not_found_on_bound_account"}
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    _register_created(
+        account,
+        str(op_copy.get("name") or f"u{account['fleetSlot']}_{task_id[:6]}"),
+        task_id,
+        str(found.get("agentId") or ""),
+        str(found.get("title") or "Reconciled task"),
+        DEFAULT_MODEL,
+        DEFAULT_EFFORT,
+        op_copy.get("project"),
+        None,
+        operation_id=resolve_operation_id,
+    )
+    _mark_creation(resolve_operation_id, "reconciled_attached", task_id=task_id)
+    return {"ok": True, "operationId": resolve_operation_id, "status": "reconciled_attached",
+            "name": op_copy.get("name"), "acct": account.get("fleetSlot"), "convId": task_id}
+
+
 def _begin_creation(account: dict[str, Any], name: str, project: str | None, lease_token: str | None = None) -> str:
     """Persist a reservation before sending; unknown outcomes never expire automatically."""
     with state_lock():

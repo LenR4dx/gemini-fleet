@@ -773,6 +773,17 @@ def backend_cleanup_sessions(
     Slot compaction and state pruning never modify active sessions or unexpired launch leases.
     """
     eff_proj = sanitize_project_name(project)
+    from ..identities import IDENTITIES_FILE
+    if IDENTITIES_FILE.exists():
+        return _identity_cleanup_sessions(
+            project=eff_proj,
+            idle_secs=idle_secs,
+            include_done_wait=include_done_wait,
+            compact_slots=compact_slots,
+            prune_state=prune_state,
+            sync_panel=sync_panel,
+            force=force,
+        )
     tracked = load_tracked_conversations(project=eff_proj)
     ephemeral_cids = {
         (int(e.get("acct", -1)), str(e.get("convId")))
@@ -843,16 +854,115 @@ def backend_cleanup_sessions(
     }
 
 
+def _identity_cleanup_sessions(
+    *,
+    project: str | None = None,
+    idle_secs: int | None = None,
+    include_done_wait: bool = False,
+    compact_slots: bool = True,
+    prune_state: bool = True,
+    sync_panel: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Identity-safe project-scoped cleanup that never touches unbound legacy rows or pending operations."""
+    from ..account_tasks import identity_release, identity_scan
+    from ..panel.controller import PANEL_TARGET_FILE, cmd_sync_dashboard
+    from ..config import BROWSER_SESSION
+
+    with state_lock():
+        raw_entries = load_sessions_raw()
+        pending_names = {
+            (int(e["acct"]), str(e["name"]))
+            for e in raw_entries
+            if e.get("pendingOperation")
+        }
+    tracked = [
+        w for w in load_tracked_conversations(project=project)
+        if w.get("accountKey") and (int(w["acct"]), str(w["name"])) not in pending_names
+    ]
+    scanned = classify_and_update_state(identity_scan(tracked)) if tracked else []
+    to_release: list[dict[str, Any]] = []
+    for r in scanned:
+        kind = str(r.get("kind") or "")
+        silent = int(r.get("silentSecs") or 0)
+        if r.get("dlUrls") and not r.get("isAcked"):
+            continue
+        if r.get("surface") == SURFACE_ENTERPRISE and str(r.get("state") or "").upper() in ("IDLE", "COMPLETED", "CANCELLED", "FAILED"):
+            if include_done_wait and (idle_secs is None or silent >= int(idle_secs)):
+                to_release.append(r)
+        elif kind in ("DONE_ACKED", "DONE_EMPTY", "GAVE_UP"):
+            to_release.append(r)
+        elif include_done_wait and kind == "DONE_WAIT":
+            if idle_secs is None or silent >= int(idle_secs):
+                to_release.append(r)
+    released = (
+        identity_release(to_release, project=project, delete_remote=True, force=force)
+        if to_release
+        else []
+    )
+    comp_summary: dict[str, Any] = {}
+    orphan_summary: dict[str, int] = {}
+    if compact_slots or prune_state:
+        with state_lock():
+            entries = load_sessions_raw()
+            if compact_slots:
+                # Preserve legacy unbound rows and any row with pendingOperation untouched.
+                protected = [e for e in entries if e.get("pendingOperation") or not e.get("accountKey")]
+                eligible = [e for e in entries if not e.get("pendingOperation") and e.get("accountKey")]
+                compacted, comp_summary = compact_account_slots(eligible)
+                entries = protected + compacted
+                save_sessions_raw(entries)
+            if prune_state:
+                st = load_state()
+                # Preserve unbound state records from pruning so legacy workers aren't lost silently.
+                unbound_convs = {k: v for k, v in (st.get("convs") or {}).items() if isinstance(v, dict) and not v.get("accountKey")}
+                orphan_summary = prune_orphan_state(st, entries)
+                st.setdefault("convs", {}).update(unbound_convs)
+                save_state(st)
+    pruned_res_workers = prune_stale_active_workers() if prune_state else 0
+    panel_sync: dict[str, Any] | None = None
+    if sync_panel and PANEL_TARGET_FILE.exists():
+        try:
+            rc = cmd_sync_dashboard(argparse.Namespace(session=BROWSER_SESSION, refresh_resources=False))
+            panel_sync = {"ok": rc == 0, "mode": "identity"}
+        except Exception as exc:
+            panel_sync = {"ok": False, "err": str(exc)}
+    return {
+        "ok": True,
+        "mode": "identity",
+        "project": project,
+        "scanned": len(scanned),
+        "released": released,
+        "wiped_vms": [],
+        "compactedSlots": comp_summary,
+        "prunedOrphanState": orphan_summary,
+        "prunedResourceWorkers": pruned_res_workers,
+        "panelSync": panel_sync,
+    }
+
+
 def _identity_watch(args: argparse.Namespace) -> None:
-    """Monitor identity-bound workers without invoking legacy automatic mutations."""
+    """Monitor identity-bound workers with browser-disconnect backoff and no legacy auto-mutations."""
     project = sanitize_project_name(getattr(args, "project", None) or os.environ.get("GEMINI_PROJECT"))
     daemon = bool(getattr(args, "daemon", False))
     deadline = float("inf") if daemon else time.time() + max(1, int(getattr(args, "timeout", 1800)))
     interval = max(10, int(getattr(args, "interval", 12)))
+    reap_idle_colab_secs = int(getattr(args, "reap_idle_colab_secs", 0) or 0)
+    last_colab_reap = 0.0
+    backoff = 0
     previous = None
     while time.time() < deadline:
-        tracked = load_tracked_conversations(project=project)
-        raw = backend_scan(tracked, spacing_ms=max(250, int(getattr(args, "spacing_ms", 500)))) if tracked else []
+        try:
+            tracked = load_tracked_conversations(project=project)
+            raw = backend_scan(tracked, spacing_ms=max(250, int(getattr(args, "spacing_ms", 500)))) if tracked else []
+            backoff = 0
+        except RuntimeError as exc:
+            print(json.dumps({"event": "browser_unavailable", "error": str(exc)}), flush=True)
+            if not daemon:
+                return
+            backoff = min(60, max(5, backoff * 2 if backoff else 5))
+            time.sleep(backoff)
+            continue
         rows = classify_and_update_state(raw, zombie_mins=float(getattr(args, "zombie_mins", 12)),
                                          zero_step_zombie_mins=float(getattr(args, "zero_step_zombie_mins", 5)))
         status = [{"name": r.get("name"), "acct": r.get("acct"), "surface": r.get("surface"),
@@ -860,6 +970,13 @@ def _identity_watch(args: argparse.Namespace) -> None:
         if status != previous:
             print(json.dumps({"event": "identity_watch", "workers": status}), flush=True)
             previous = status
+        if reap_idle_colab_secs > 0 and (time.time() - last_colab_reap) >= 60.0:
+            try:
+                from ..resources.colab import reap_idle_colab_runtimes
+                reap_idle_colab_runtimes(idle_secs=reap_idle_colab_secs)
+            except Exception:
+                pass
+            last_colab_reap = time.time()
         if not daemon and (not rows or all(r.get("kind") in ("DONE_WAIT", "DONE_ACKED", "DONE+DL", "DONE_APPROVAL", "ERROR", "GAVE_UP") or r.get("err") for r in rows)):
             return
         remaining = deadline - time.time()

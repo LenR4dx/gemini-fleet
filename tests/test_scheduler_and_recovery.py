@@ -124,5 +124,112 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([a["queued"] for a in plan["assignments"]], [False, True])
 
 
+class RecoveryAndCleanupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = pathlib.Path(self.tmp.name)
+        for obj, attr, value in (
+            (account_dispatch, "PENDING_CREATIONS_FILE", root / "pending.json"),
+            (config, "STATE_LOCK_FILE", root / "state.lock"),
+            (state, "SESSIONS_FILE", root / "sessions.json"),
+            (state, "STATE_FILE", root / "state.json"),
+        ):
+            p = mock.patch.object(obj, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.account = {"accountKey": "a" * 64, "surface": "consumer", "fleetSlot": 1, "indexes": [1], "status": "DISCOVERED"}
+
+    def test_reconcile_inspect_attach_and_mark_failed(self) -> None:
+        op_id = account_dispatch._begin_creation(self.account, "w1", "demo")
+        account_dispatch._mark_creation(op_id, "unknown", error="creation_outcome_unknown")
+        inv = {"accounts": [self.account], "_targets": []}
+        with mock.patch.object(account_dispatch, "refresh_identity_inventory", return_value=inv), \
+             mock.patch("gemini_fleet.account_tasks.identity_list_convs", return_value={
+                 "ok": True, "convs": [{"convId": "remote99", "title": "demo task"}],
+             }):
+            inspected = account_dispatch.reconcile_pending_creations()
+            self.assertTrue(inspected["requiresManualDecision"])
+            self.assertEqual(inspected["pending"][0]["candidates"][0]["convId"], "remote99")
+
+            wrong = account_dispatch.reconcile_pending_creations(resolve_operation_id=op_id, attach_task_id="missing")
+            self.assertEqual(wrong["error"], "task_not_found_on_bound_account")
+
+            attached = account_dispatch.reconcile_pending_creations(resolve_operation_id=op_id, attach_task_id="remote99")
+        self.assertTrue(attached["ok"])
+        self.assertEqual(attached["convId"], "remote99")
+        self.assertEqual(state.load_sessions_raw()[0]["convId"], "remote99")
+        self.assertEqual(account_dispatch.list_pending_creations(), [])
+
+        op2 = account_dispatch._begin_creation(self.account, "w2", "demo")
+        account_dispatch._mark_creation(op2, "unknown", error="creation_outcome_unknown")
+        cleared = account_dispatch.reconcile_pending_creations(resolve_operation_id=op2, mark_failed=True)
+        self.assertTrue(cleared["ok"])
+        self.assertEqual(cleared["status"], "reconciled_failed")
+        row2 = next(e for e in state.load_sessions_raw() if e["name"] == "w2")
+        self.assertNotIn("pendingOperation", row2)
+
+    def test_identity_cleanup_protects_unbound_legacy_and_pending_rows(self) -> None:
+        key_ent = "e" * 64
+        ent_acct = {"accountKey": key_ent, "surface": "enterprise", "fleetSlot": 0}
+        account_dispatch._register_created(ent_acct, "ent_done", "111", "ag", "prompt", "Neon", "high", "demo", None)
+        with config.state_lock():
+            entries = state.load_sessions_raw()
+            entries.append({"acct": 1, "name": "legacy_unbound", "convId": "old123", "project": "demo"})
+            entries.append({"acct": 1, "name": "pending_w", "convId": None, "project": "demo",
+                            "accountKey": "a" * 64, "pendingOperation": "op_keep"})
+            state.save_sessions_raw(entries)
+            st = state.load_state()
+            st.setdefault("convs", {})["1:old123"] = {"name": "legacy_unbound", "acct": 1, "convId": "old123", "project": "demo"}
+            state.save_state(st)
+
+        fake_scan = [{"name": "ent_done", "acct": 0, "convId": "111", "project": "demo",
+                      "surface": "enterprise", "accountKey": key_ent, "state": "IDLE", "candState": [2], "agentId": "ag"}]
+        with mock.patch("gemini_fleet.identities.IDENTITIES_FILE") as m_id, \
+             mock.patch("gemini_fleet.account_tasks.identity_scan", return_value=fake_scan) as m_scan, \
+             mock.patch("gemini_fleet.account_tasks.identity_release", return_value=[{"ok": True, "localReleased": True, "remoteDeleted": False}]) as m_rel:
+            m_id.exists.return_value = True
+            res = watcher.backend_cleanup_sessions(
+                project="demo", include_done_wait=True, idle_secs=0,
+                compact_slots=True, prune_state=True, sync_panel=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "identity")
+        # Legacy unbound and pending rows must NEVER be scanned or released.
+        self.assertEqual([x["name"] for x in m_scan.call_args.args[0]], ["ent_done"])
+        m_rel.assert_called_once()
+        remaining_names = {e["name"] for e in state.load_sessions_raw()}
+        self.assertIn("legacy_unbound", remaining_names)
+        self.assertIn("pending_w", remaining_names)
+        self.assertIn("1:old123", state.load_state().get("convs", {}))
+
+    def test_identity_watch_recovers_after_transient_browser_disconnect(self) -> None:
+        args = argparse.Namespace(project="demo", daemon=True, timeout=60, interval=10, spacing_ms=250,
+                                  zombie_mins=12, zero_step_zombie_mins=5, reap_idle_colab_secs=0)
+        calls = {"n": 0}
+
+        def fake_scan(_items, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("CDP endpoint unavailable")
+            return []
+
+        sleeps = []
+
+        def fake_sleep(secs):
+            sleeps.append(secs)
+            if len(sleeps) >= 2:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(watcher, "load_tracked_conversations", return_value=[{"name": "w", "acct": 1, "convId": "a"}]), \
+             mock.patch.object(watcher, "backend_scan", side_effect=fake_scan), \
+             mock.patch.object(watcher, "classify_and_update_state", return_value=[]), \
+             mock.patch.object(watcher.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(KeyboardInterrupt):
+                watcher._identity_watch(args)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sleeps[0], 5)
+
+
 if __name__ == "__main__":
     unittest.main()
