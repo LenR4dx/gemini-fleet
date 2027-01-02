@@ -1,38 +1,41 @@
 # Heterogeneous environment validation
 
-This is a dated-in-context snapshot, not a guarantee of subscription entitlements or future quota. All remote tests used a dedicated test project and harmless prompts. Account identifiers, organization configuration, private task content, and credentials are deliberately omitted.
+This is a snapshot of authorized live tests using dedicated test projects (`fleet-capability-test`, `fleet-e2e-test`) and harmless prompts. Account identifiers, organization configuration, GCP project numbers, private task contents, and credentials are deliberately omitted.
 
 | Resource | Evidence | Remaining uncertainty |
 | :--- | :--- | :--- |
-| Web 0, Enterprise | Identity and organization-bound target discovered; Neon task created; successor parent confirmed; rendered response matched the test marker; a running task was cancelled and confirmed `CANCELLED`. Remote deletion returned `PERMISSION_DENIED`; local release reported `remoteDeleted: false`. | Remaining quota, full long-response completeness, artifacts, and organization-specific tools remain unknown. |
-| Web 1, Consumer, user-reported Pro | Identity-bound Neon task created; requested extended thinking verified; returned text matched the test marker. A later task read an attached text file and a follow-up read a second attachment while retaining the previous marker. | Plan and capabilities must not be inferred solely from tier codes. Large files and other formats are not yet validated live. |
-| Web 2, Consumer, user-reported restricted plan | Identity-bound Hydrogen task created; requested thinking level verified; returned text matched the test marker. A later task read an attached text file and returned its contents. A separate 2 MiB + 1 byte text upload returned a blob after two chunks. | Exact subscription, additional models, other attachment formats, and worker processing of large attachments remain unverified. |
-| AGY profiles 0–2 | Three authenticated, distinct identities. Profiles 0 and 2 concurrently read a temporary local file and returned its marker. A profile 0 CLI process was interrupted, its child exited, and a subsequent task succeeded. Profile 1 reported quota exhausted. | Remote-side cancellation semantics and interruption/recovery on each profile remain unverified. |
-| Colab | One ADC profile; live identity and a balance of 363.11 CU were observed. Dedicated CPU and T4 runtimes executed code, returned a downloaded marker file, and accepted stop commands; the following session inventory contained no test runtimes. A separate CPU test verified Fleet `colab exec` stopped its own runtime after completion. | Reaper behavior and failure recovery are covered by synthetic tests, not yet a complete live failure-injection test. |
-| Pi OAuth / Gemini API | Both lanes disabled in the local configuration. | Optional integration remains unvalidated for this environment. |
+| Web 0, Enterprise | Identity and organization-bound target discovered; `Neon` task created; successor parent confirmed; `widgetStreamTask` retrieved a 13,519-char response losslessly (`completeness: COMPLETE`, `START_MARKER`/`MID_MARKER`/`END_MARKER` all present); `run_command` ran `137 * 149 = 20413`; `write_to_file` saved `/workspace/deliverables/ent_marker.txt`; `artifacts` listed it (skipping directory) and `download` fetched exact 16 bytes (`ENT_ARTIFACT_OK\n`); cancellation confirmed `CANCELLED`; `listConnectors` returned 277 scrubbed connectors (Drive Google-account; GitHub/GitLab/Docs/Sheets require consent). Remote deletion returned `PERMISSION_DENIED`; local release reported `remoteDeleted: false`. | Remaining quota is `UNKNOWN`; Enterprise uploads unsupported; Drive/GitHub live reads/writes untouched without user authorization. |
+| Web 1, Consumer, user-reported Pro | Identity-bound `Neon High` task verified (`effortVerified: true`); built-in Python sandbox ran `137 * 149 = 20413`; text attachment and follow-up attachment preserved prior marker; `ChatLayoutSurfaceBootstrapQuery` verified `Auto`, `Helium`, `Neon` (Low/Med/High); live dashboard action bridge released an E2E worker remotely (`remoteDeleted: true`). | Plan must not be inferred solely from `TIER1`; live Consumer approval card payload unverified; large/non-text attachments untested. |
+| Web 2, Consumer, user-reported restricted plan | `capabilities` verified `Auto`, `Helium`, `Neon` (Low/Med/High); live `Neon High` task verified (`effortVerified: true`) and Python sandbox ran `137 * 149 = 20413`; text attachment and 2 MiB + 1 byte chunked upload succeeded; worker released remotely (`remoteDeleted: true`). | Exact subscription name and limits beyond tested tasks remain unverified; live Consumer approval card payload unverified. |
+| AGY profiles 0–2 | Three distinct authenticated identities. All 3 (`gemini0`, `gemini1`, `gemini2`) executed concurrently via `fleet_resources.py dispatch --skip-web` in ~8s, reading a temp local file and returning its exact marker with verified per-profile models (`gemini-4-neon-high` on `gemini0`/`gemini1`, `gemini-4-hydrogen-high` on `gemini2`). Profile 0 local interruption and subsequent run succeeded. | Remote-side cancellation semantics per profile remain unverified. |
+| Colab | One ADC profile (`363.11 CU` reported). Dedicated CPU and T4 runtimes executed code, returned downloaded marker files, and stopped cleanly; following session inventory contained no test runtimes. | Reaper failure recovery covered by synthetic tests rather than live failure injection. |
+| Pi OAuth / Gemini API | Both lanes persistently disabled in local configuration. | Optional integration remains unvalidated for this environment. |
 
-The browser reconnected after the host restart through the existing authenticated Chrome profile using loopback CDP in WSL mirrored networking. The three account identities were rediscovered with their original local slots. This demonstrates one reconnection; it does not establish exhaustive recovery or prove zero regressions.
+## End-to-end orchestration & interactive dashboard test
 
-Reproducible read-only checks:
+- `python3 gemini_backend.py accounts`, `capabilities`, `quota 0 1 2`, and `fleet_resources.py survey --skip-web --json` discovered 3 Web accounts, 3 AGY profiles, 1 Colab profile, 0 setup gaps, and 2 disabled Pi lanes.
+- `fleet_resources.py dispatch --project fleet-e2e-test` launched simultaneously across Enterprise 0 (`4 Neon`), Consumer 1 (`Neon High`, `effortVerified: true`), and AGY `gemini2` (`gemini-4-hydrogen-high`, 4.3s). All three returned exact unique markers; Enterprise returned `completeness: COMPLETE` via `widgetStreamTask`.
+- Rebuilt interactive dashboard (`5293` lines, `0` Trusted-Types issues) injected cleanly on Consumer tab, synced all 3 accounts (`ambiguousSlots: 0`, omitting unbound legacy rows), and executed DOM button clicks (`Refresh Now`, `Inspect`, `Fetch Full Result`, two-click `Release`) through `python3 gemini_panel.py process-actions --sync-if-needed` (`handled: 3, refreshRequested: true`), releasing the Consumer worker remotely and resyncing the panel.
+- Identity-safe cleanup released the Enterprise worker locally and left 0 unresolved `pending-creations` and 0 active Colab runtimes.
+
+## Reproducible read-only checks
 
 ```bash
 python3 gemini_backend.py accounts
+python3 gemini_backend.py capabilities
 python3 gemini_backend.py quota 0 1 2
-python3 gemini_backend.py list-convs 0 --limit 2
-python3 gemini_backend.py list-convs 1 --limit 2
-python3 gemini_backend.py list-convs 2 --limit 2
 python3 gemini_backend.py pending-creations
 python3 fleet_resources.py lane
-python3 gemini_panel.py sync-dashboard
+python3 fleet_resources.py survey --skip-web
 python3 -m unittest discover -s tests
 python3 panel/build.py --check
 python3 -m compileall -q gemini_fleet tests
 ```
 
-The `accounts`, quota, and listing commands require the pre-attached authenticated browser. `result <worker>` is an explicit read operation; Enterprise uses a temporary background task tab and reports completeness as unknown. Remote creation, follow-ups, cancellation, and deletion change account state or consume quota and should be run only as intentional tests. Do not blindly retry unresolved submissions.
+## Remaining gaps
 
-The identity-bound dashboard accepts local snapshots across browser origins. Two consecutive watcher updates displayed three accounts, with no bound workers; six legacy rows without matching identity bindings were omitted. `watch-dashboard` provides periodic refresh while it runs. This is a read-only view: use the identity-bound CLI for actions. Dashboard management actions are not yet implemented.
-
-Identity-bound Consumer approval now has a read-only card inspection and an explicit fingerprint-and-action confirmation path. Synthetic tests cover card changes, identity binding, and ambiguous submissions. No live approval card has yet validated the protocol.
-
-Known gaps include complete long Enterprise results and artifacts, Enterprise uploads, live validation of Consumer approvals, automatic reconciliation after ambiguous outcomes, plan-aware capacity scheduling, and end-to-end live tests of all recovery paths. The identity watcher currently monitors without legacy automatic approval, retry, failover, or cleanup. Existing unbound workers require a separate safe migration; Fleet does not silently attach them to an identity.
+- Live Consumer approval card validation (currently covered by synthetic tests only).
+- Enterprise file uploads (`ENTERPRISE_UPLOAD_UNSUPPORTED`).
+- Authorized live tests of external Drive/Docs/Sheets/GitHub/GitLab connectors.
+- Live failure-injection testing of Colab reaper and automatic browser reconnection during active multi-account runs (synthetic unit tests cover reconnect backoff, reconciliation, and idempotency).
+- Legacy unbound sessions remain preserved separately and require explicit migration if desired; Fleet never silently binds them to an identity.

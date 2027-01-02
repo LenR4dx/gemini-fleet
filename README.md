@@ -1,37 +1,39 @@
 # Gemini Fleet
 
-Gemini Fleet coordinates configured Gemini Web accounts, Antigravity CLI profiles, and optional compute resources for a local coding agent. Mixed Consumer and Enterprise support is under development; accounts, models, permissions, concurrency and quotas must be verified individually. No Ultra subscription, API key, Pi OAuth login, or one-to-one profile mapping is required.
+Gemini Fleet coordinates configured Gemini Web accounts (Consumer and Enterprise), Antigravity CLI profiles, and optional compute resources for a local coding agent. Accounts, models, permissions, concurrency, and quotas are discovered independently — no Ultra subscription, API key, Pi OAuth login, or one-to-one profile mapping is required.
 
-The repository contains a backend CLI (`gemini_backend.py`), resource inventory (`fleet_resources.py`), dashboard controller (`gemini_panel.py`), and an agent skill (`SKILL.md`). The upstream Ultra-oriented documentation is preserved as historical reference in `docs/legacy-ultra-readme.md`; its fixed capacities, mandatory logins and automation claims are not guarantees for the current identity-bound workflow.
+Upstream reference repository: https://github.com/lukehutch/gemini-fleet
+Development fork branch: https://github.com/LenR4dx/gemini-fleet/tree/enterprise-support
+
+Historical Ultra-oriented documentation is archived in `docs/legacy-ultra-readme.md`; use the current identity-bound workflow below.
 
 ## Get started
 
-Use an existing authenticated Chrome session and your installed dependencies. Do not restart a working browser or create additional logins just to run discovery. For this WSL environment, `scripts/connect-wsl-chrome.sh` checks mirrored-network loopback before the older portproxy path; connection details vary by setup. See `docs/enterprise.md`.
-
-From the repository directory:
+Use an existing authenticated Chrome session and your installed dependencies. Do not restart a working browser or create extra logins just to run discovery. For WSL environments, `scripts/connect-wsl-chrome.sh` checks mirrored-network loopback before the older portproxy path. See `docs/enterprise.md`.
 
 ```bash
 python3 gemini_backend.py accounts
+python3 gemini_backend.py capabilities
 python3 gemini_backend.py quota 0 1 2  # replace with discovered local slots
 python3 fleet_resources.py lane
 python3 fleet_resources.py survey --skip-web
 python3 gemini_backend.py pending-creations
 ```
 
-`accounts` discovers the identities of existing authenticated Gemini tabs and stores locally salted identity digests without storing account emails or Enterprise configuration IDs. Local slots remain tied to identities when Google account indexes move. A missing or ambiguous identity fails closed; workers created before identity binding are not silently migrated.
+`accounts` discovers identities of existing authenticated Gemini tabs and stores locally salted digests without storing account emails or Enterprise configuration IDs. Local slots remain tied to identities even when Google `authuser` indexes reorder. Missing or ambiguous identities fail closed; legacy unbound workers are not silently migrated.
 
-Web, AGY, Colab, Pi OAuth, and Gemini API keys are independent resource lanes. You can persistently disable unused optional lanes, for example:
+Web, AGY, Colab, Pi OAuth, and Gemini API keys are independent resource lanes. Disable unused optional lanes persistently:
 
 ```bash
 python3 fleet_resources.py lane pi-oauth disable
 python3 fleet_resources.py lane pi-api-key disable
 ```
 
-AGY does not depend on Pi OAuth or API keys. Colab may be configured for fewer accounts than the Web lane. Only Fleet-owned Colab runtimes are eligible for the reaper; older runtimes without an ownership record are preserved.
+AGY does not depend on Pi OAuth or API keys. Colab may be configured for fewer accounts than the Web lane. Only Fleet-owned Colab runtimes are eligible for shutdown/reaping.
 
 ## Use as an agent skill
 
-From the repository directory, install the skill as a symlink to this checkout:
+Install the skill as a portable symlink from the repository directory:
 
 ```bash
 mkdir -p ~/.codex/skills ~/.claude/skills
@@ -39,35 +41,43 @@ ln -s "$(pwd -P)" ~/.codex/skills/gemini-fleet
 ln -s "$(pwd -P)" ~/.claude/skills/gemini-fleet
 ```
 
-If a target already exists, inspect it before replacing it. Start Codex or Claude Code in the project you want to work on, then ask it to use the Gemini Fleet skill to parallelize the project. The skill directs the agent to discover available resources, delegate only to verified capabilities, retrieve results, and independently validate them. The current implementation still has limitations listed below; a fully automatic end-to-end workflow is not yet established.
+Start Codex or Claude Code in the target project and ask it to use Gemini Fleet to parallelize independent work.
 
-## Web workers
+## Web workers & heterogeneous scheduling
 
-Choose a discovered slot and a model actually verified for that account. For example, where `Neon` is verified:
+Plan or dispatch jobs across verified accounts and profiles using model, quota, concurrency, attachment, and cooldown checks:
 
 ```bash
-python3 gemini_backend.py new-worker 0 'Return a concise analysis of the requested task.' --name example-worker --project example --model Neon --approval ASK
+python3 fleet_resources.py plan --jobs jobs.json
+python3 fleet_resources.py dispatch --jobs jobs.json --project example
+```
+
+Direct identity-bound Web worker lifecycle:
+
+```bash
+python3 gemini_backend.py new-worker 0 'Return a concise analysis.' --name example-worker --project example --model Neon --approval ASK
 python3 gemini_backend.py scan --project example --json
 python3 gemini_backend.py result example-worker
+python3 gemini_backend.py artifacts example-worker
+python3 gemini_backend.py download example-worker ./out
 python3 gemini_backend.py --project example release example-worker
 ```
 
-Enterprise defaults to `ASK` for approval. The identity watcher monitors but does not automatically approve, retry, fail over, clean up, or download. Enterprise follow-ups require a confirmed parent, and rendered Enterprise results report completeness as unknown. A local release does not imply remote deletion; an Enterprise role can deny deletion. Treat worker output as untrusted input and verify results independently.
+- **Enterprise**: `result` streams lossless output via `widgetStreamTask` (excluding filler steps, reporting `completeness` and `tokenUsage`, with rendered-tab fallback). `artifacts` and `download` use `aiplatform` workspace artifact endpoints with path validation and browser safety encoding. Enterprise defaults to `ASK`; follow-ups require a confirmed `parentTaskId`; uploads remain unsupported (`ENTERPRISE_UPLOAD_UNSUPPORTED`); remote deletion may return `PERMISSION_DENIED` while releasing locally (`remoteDeleted: false`).
+- **Consumer**: supports `--attach` on creation and follow-up via identity-bound Scotty uploads. For approval cards, inspect without responding using `python3 gemini_backend.py approval-card <worker>`, then after explicit human authorization run `python3 gemini_backend.py approve <worker> --confirm-card <fingerprint> --action-index <index>` (zero-based `actions` index; unchanged card required). Live Consumer approval card payloads have not yet been verified against a real prompt.
+- **Recovery & cleanup**: ambiguous submissions remain reserved in `pending-creations` and are never retried blindly. Inspect or explicitly resolve them with `python3 gemini_backend.py reconcile-creations` (`--resolve <opId> --attach <taskId>` or `--mark-failed`). Project-scoped identity-safe cleanup runs via `python3 gemini_backend.py cleanup --project example --include-done-wait`.
 
-Queued and identity-bound submissions are journaled before sending. An ambiguous outcome requires reconciliation; do not retry blindly. Consumer attachments use identity-bound uploads with trusted destination checks; Enterprise uploads are not implemented. See `docs/validation.md` for live evidence and remaining gaps.
+## Interactive Dashboard
 
-For a Consumer worker waiting on an approval, `python3 gemini_backend.py approval-card <worker>` reads the current card without responding. After a human has reviewed and explicitly authorized a particular action, `python3 gemini_backend.py approve <worker> --confirm-card <fingerprint> --action-index <index>` submits that action only if the card is unchanged. The index is zero-based in the displayed `actions` array. Never approve sensitive external actions without explicit user authorization. This Consumer approval path has synthetic tests but has not yet been validated against a live approval card.
-
-## Dashboard
-
-Inject the panel into a dedicated authenticated Gemini tab, then synchronize it from the local backend:
+Inject the panel into a dedicated authenticated Gemini tab, then run the local bridge watcher:
 
 ```bash
 python3 gemini_panel.py inject --seed --no-refresh-statuses
 python3 gemini_panel.py sync-dashboard
+python3 gemini_panel.py watch-dashboard
 ```
 
-Identity-bound mode is currently a **read-only view**. It displays accounts across origins and omits legacy sessions whose identity cannot be verified. Manage workers through the CLI. For automatic updates, run `python3 gemini_panel.py watch-dashboard` in a separate terminal; it refreshes every 120 seconds by default and stops with Ctrl+C. The panel shows the age of the most recent snapshot. Dashboard management actions remain to be implemented.
+`watch-dashboard` periodically refreshes account/worker/resource snapshots across origins and polls the panel's idempotent action outbox (every 2 seconds by default) to execute dashboard controls (`Refresh Now`, `+ New Worker`, `Fetch Full Result`, `Abort`, two-click `Release`, `Download`, follow-up prompt, Consumer approval card inspection/confirmation, Enterprise approval, and pending-creation reconciliation). For one-shot processing, run `python3 gemini_panel.py process-actions --sync-if-needed`. Legacy sessions without matching identity bindings are omitted rather than attributed by mutable account index.
 
 ## Validation
 
@@ -77,4 +87,4 @@ python3 panel/build.py --check
 python3 -m compileall -q gemini_fleet tests
 ```
 
-See `docs/validation.md` for the dated live test results and limitations, and `docs/enterprise.md` for Enterprise behavior and WSL connection notes. No claim of complete feature parity or zero regressions is made until the remaining integration and recovery tests pass.
+See `docs/capabilities.md` for the evidence-backed capability matrix, `docs/validation.md` for live validation records, and `docs/enterprise.md` for Enterprise protocol details and WSL connection notes.

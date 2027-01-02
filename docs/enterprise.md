@@ -14,6 +14,9 @@ Enterprise tasks are Discovery Engine widget RPCs (`widgetCreateTask`, `widgetGe
 | `approve` | `widgetResumeTask` when the task is `REQUIRES_ACTION`. |
 | `abort` | `widgetCancelTask`. |
 | `release` | `widgetDeleteTask` for that tracked task only. A role without that permission gets `PERMISSION_DENIED`; Fleet returns the error. A WORKING task is cancelled first. |
+| `result` | Streams lossless events via `widgetStreamTask` (excludes filler steps, reports `completeness` and `tokenUsage`, falls back to rendered background tab if unavailable). |
+| `artifacts` / `download` | Lists files via `aiplatform` `/artifacts` (`workspaceArtifacts[].taskArtifactFile`, skipping directories) and downloads via `:download?alt=media` with `X-Goog-Encode-Response-If-Executable: base64` (handles `x-goog-safety-encoding: base64`, rejects path traversal and spoofed hosts). |
+| `capabilities` | Reports redacted verified models and scrubbed connector highlights (`widgetFetchConnectorWidgets`, stripping project numbers and server URIs). |
 | `quota` | Server-enforced reasons such as `QUOTA_EXHAUSTED` or `CONCURRENCY_LIMIT_REACHED`. There is no GXU 5h/week pool. |
 | `upload` / `--attach` | Refused with `ENTERPRISE_UPLOAD_UNSUPPORTED`. Scotty keys are empty on Enterprise. |
 | Models | Aliases: Neon → `gemini-4-neon`, Hydrogen → `gemini-4-hydrogen-fast`, Carbon → `gemini-4-carbon`, Helium → `gemini-helium`, Auto → `AUTO`. |
@@ -24,13 +27,14 @@ Approval is sent as `ASK`, `AUTO`, or `ALWAYS_APPROVE`. The default is `ASK`; ot
 
 ## Dashboard
 
-Inject the panel on the Enterprise tab the same way as on the consumer hub:
+Inject the panel on the Enterprise tab or any authenticated Gemini tab:
 
 ```bash
-python3 gemini_panel.py --session gemini-pool inject --seed
+python3 gemini_panel.py --session gemini-pool inject --seed --no-refresh-statuses
+python3 gemini_panel.py --session gemini-pool watch-dashboard
 ```
 
-The account strip shows an Enterprise chip and the note "Enterprise · server-enforced quota". It does not draw GXU bars and it does not hide the worker buttons.
+The account strip shows an Enterprise chip, verified models, and the note "Enterprise · server-enforced quota" (no GXU bars). With an identity registry, `watch-dashboard` synchronizes all bound accounts across origins and processes idempotent dashboard UI actions via the local CDP bridge.
 
 ## WSL2
 
@@ -38,6 +42,4 @@ The account strip shows an Enterprise chip and the note "Enterprise · server-en
 
 ## Limits
 
-After `python3 gemini_backend.py accounts` creates the local identity registry, newly bound workers use identity-bound browser targets for task operations. Older workers without an identity binding are not routed automatically. Task follow-up is a new task with `parentTaskId`, not a BardChatUi turn; Fleet retargets the local worker only when the server confirms its parent. An unverified successor remains remote and is flagged for reconciliation. The watcher reports terminal states as unknown until the result is validated. `python3 gemini_backend.py result <worker>` reads the rendered agent response in a temporary background tab and reports completeness as unknown; long responses and artifacts need further validation. File upload is unsupported. Historical task failure reasons are diagnostics, not authoritative current quota. `widgetDeleteTask` can be forbidden for a Business role even when cancel is allowed. Model lists marked `modelsVerified: false` are fallback hints, not evidence of entitlement.
-
-With an identity registry, inject the panel in a dedicated Gemini tab and run `python3 gemini_panel.py sync-dashboard` to send a fresh account, worker and resource snapshot to that tab. For periodic refresh, run `python3 gemini_panel.py watch-dashboard` in a separate terminal; it stops on Ctrl+C and shows snapshot age in the panel. The view is read-only; use the identity-bound CLI to manage workers. Legacy rows without a matching identity are omitted rather than attributed by mutable account index.
+After `python3 gemini_backend.py accounts` creates the local identity registry, newly bound workers use identity-bound browser targets for task operations. Older workers without an identity binding are not routed automatically. Task follow-up is a new task with `parentTaskId`, not a BardChatUi turn; Fleet retargets the local worker only when the server confirms its parent. An unverified successor remains remote and is flagged for reconciliation (`reconcile-creations`). The watcher reports terminal states as unknown until `result` validates the stream output. File upload is unsupported. Historical task failure reasons are diagnostics, not authoritative current quota. `widgetDeleteTask` can be forbidden (`PERMISSION_DENIED`) for a Business role even when cancel is allowed. External connectors (Drive, GitHub, GitLab, Docs, Sheets) are cataloged but untouched without explicit user OAuth consent and authorization.
