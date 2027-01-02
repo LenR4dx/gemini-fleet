@@ -321,14 +321,21 @@ def identity_download(target: dict[str, Any], dest_dir: str, *, ack: bool = Fals
             "bytes": len(payload), "respId": scan.get("respId"), "historyEvent": event}
 
 
-def identity_approve(target: dict[str, Any], *, actor: str = "cli") -> dict[str, Any]:
+def identity_approve(target: dict[str, Any], *, actor: str = "cli", fingerprint: str | None = None,
+                     action_index: int | None = None, model: str | None = None, effort: str | None = None) -> dict[str, Any]:
     base = {"name": target.get("name"), "acct": target.get("acct"), "convId": target.get("convId")}
     if actor != "cli":
         return {**base, "ok": False, "error": "approval_requires_explicit_action"}
     if not target.get("accountKey") or not target.get("convId"):
         return {**base, "ok": False, "error": "account_identity_unbound"}
+    if target.get("surface") == "consumer":
+        from .account_approval import confirm_consumer_approval
+        from .config import DEFAULT_EFFORT, DEFAULT_MODEL
+        return confirm_consumer_approval(target, fingerprint, action_index, model=model or DEFAULT_MODEL, effort=effort or DEFAULT_EFFORT)
     if target.get("surface") != "enterprise":
-        return {**base, "ok": False, "error": "consumer_identity_approval_not_implemented"}
+        return {**base, "ok": False, "error": "account_identity_unbound"}
+    if fingerprint is not None or action_index is not None:
+        return {**base, "ok": False, "error": "consumer_card_confirmation_requires_consumer"}
     source = _JS_PATH.read_text(encoding="utf-8")
     opts = json.dumps({"taskId": str(target["convId"]), "agentId": str(target.get("agentId") or "")})
     expression = "(async () => {\n" + source + "\nreturn await ZF_ENTERPRISE.resumeTask(" + opts + ");\n})()"

@@ -165,6 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ap.add_argument("--project", default=argparse.SUPPRESS)
     sp_ap.add_argument("--model", default=DEFAULT_MODEL)
     sp_ap.add_argument("--effort", default=DEFAULT_EFFORT)
+    sp_ap.add_argument("--confirm-card", default=None, help="Fingerprint of the reviewed Consumer approval card")
+    sp_ap.add_argument("--action-index", type=int, default=None, help="Index of the explicitly authorized card action")
+
+    sp_ac = sub.add_parser("approval-card", help="Inspect an identity-bound Consumer approval card without responding")
+    sp_ac.add_argument("target")
+    sp_ac.add_argument("--project", default=argparse.SUPPRESS)
 
     sp_ae = sub.add_parser("audit-effort", help="Audit server-recorded model and thinkingLevel across all tracked workers.")
     sp_ae.add_argument("--project", default=argparse.SUPPRESS)
@@ -404,11 +410,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "approve":
         targets = [resolve_target(t) for t in args.targets]
+        if (args.confirm_card is not None or args.action_index is not None) and len(targets) != 1:
+            raise SystemExit("Consumer card confirmation requires exactly one target")
         if eff_project:
             for t in targets:
                 assert_project_ownership(t, eff_project, allow_claim_unnamed=True)
-        print(json.dumps(backend_approve_batch(targets, model=args.model, effort=args.effort), indent=2))
-        return 0
+        results = backend_approve_batch(targets, model=args.model, effort=args.effort,
+                                        fingerprint=args.confirm_card, action_index=args.action_index)
+        print(json.dumps(results, indent=2))
+        return 0 if results and all(r.get("ok") for r in results) else 1
+    if args.cmd == "approval-card":
+        from ..account_approval import inspect_consumer_approval
+        target = resolve_target(args.target)
+        if eff_project:
+            assert_project_ownership(target, eff_project, allow_claim_unnamed=True)
+        result = inspect_consumer_approval(target)
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("ok") else 1
     if args.cmd == "audit-effort":
         rows = backend_audit_effort(load_tracked_conversations(project=eff_project))
         if args.json:

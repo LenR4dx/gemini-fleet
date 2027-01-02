@@ -37,6 +37,8 @@ Use `watch --project example` for ongoing monitoring when appropriate; the ident
 
 Use `prompt` for a follow-up only where supported; Enterprise must retain and verify the parent task. Consumer workers support `--attach` on creation and follow-up; Enterprise uploads remain unsupported. Never silently replace a follow-up with an independent task. An ambiguous submission remains pending: inspect `pending-creations` and reconcile manually rather than retrying blindly. Release only project-owned workers, inspect whether remote deletion actually succeeded, and do not wipe user data. Enterprise deletion may be denied even after local release.
 
+For a Consumer approval card, use `approval-card <worker>` to inspect it without responding. Obtain explicit user authorization for the specific action before running `approve <worker> --confirm-card <fingerprint> --action-index <index>`; never automatically approve external actions. The card must remain unchanged. This path is synthetically tested but not yet validated on a live approval card.
+
 AGY can run independently of Pi and API keys; discover its profile and available model before using `fleet_resources.py run-agy`. Colab is optional and can incur compute usage; use it only when authorized, and stop only runtimes confirmed as Fleet-owned. Do not require or modify other users' runtimes.
 
 ## Dashboard and limitations

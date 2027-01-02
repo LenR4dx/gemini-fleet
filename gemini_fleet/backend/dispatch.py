@@ -1468,6 +1468,8 @@ def backend_approve_batch(
     model: str | None = DEFAULT_MODEL,
     effort: str | None = DEFAULT_EFFORT,
     actor: str = "cli",
+    fingerprint: str | None = None,
+    action_index: int | None = None,
 ) -> list[dict[str, Any]]:
     """Approve safe Computer Use confirmation cards via GraphQL while refusing Drive/Workspace connectors."""
     _ = return_home
@@ -1476,7 +1478,11 @@ def backend_approve_batch(
     from ..identities import IDENTITIES_FILE
     if IDENTITIES_FILE.exists():
         from ..account_tasks import identity_approve
-        return [identity_approve(target, actor=actor) for target in targets]
+        if (fingerprint is not None or action_index is not None) and len(targets) != 1:
+            return [{"ok": False, "error": "approval_confirmation_requires_one_worker"}]
+        return [identity_approve(target, actor=actor, fingerprint=fingerprint, action_index=action_index, model=model, effort=effort) for target in targets]
+    if fingerprint is not None or action_index is not None:
+        return [{"ok": False, "error": "identity_registry_required_for_card_confirmation"}]
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")

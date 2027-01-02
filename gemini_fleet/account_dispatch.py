@@ -85,7 +85,7 @@ def _mark_creation(operation_id: str, status: str, *, task_id: str | None = None
         atomic_write_json(PENDING_CREATIONS_FILE, {"version": 1, "operations": operations})
 
 
-def _begin_followup(target: dict[str, Any], project: str | None) -> str:
+def _begin_followup(target: dict[str, Any], project: str | None, *, kind: str = "followup") -> str:
     with state_lock():
         operations = _read_pending()
         slot, name, key, cid = int(target["acct"]), str(target["name"]), target.get("accountKey"), str(target.get("convId") or "")
@@ -96,7 +96,7 @@ def _begin_followup(target: dict[str, Any], project: str | None) -> str:
             raise RuntimeError("creation_reconciliation_required")
         operation_id = uuid.uuid4().hex
         operations.append({"operationId": operation_id, "accountKey": key, "acct": slot, "surface": target.get("surface"),
-                           "name": name, "project": project, "parentTaskId": cid, "kind": "followup",
+                           "name": name, "project": project, "parentTaskId": cid, "kind": kind,
                            "status": "in_flight", "startedTs": int(time.time())})
         atomic_write_json(PENDING_CREATIONS_FILE, {"version": 1, "operations": operations})
         return operation_id
