@@ -69,10 +69,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_result = sub.add_parser("result", help="Retrieve the full available response for an identity-bound worker.")
     sp_result.add_argument("target")
 
-    sp_dl = sub.add_parser("download", help="Direct-fetch latest .zip deliverable for a conversation across any account.")
+    sp_art = sub.add_parser("artifacts", help="List downloadable artifacts for an identity-bound worker.")
+    sp_art.add_argument("target")
+    sp_art.add_argument("--folder", default=None, help="Optional Enterprise folder filter")
+
+    sp_dl = sub.add_parser("download", help="Direct-fetch latest deliverable artifact across any account.")
     sp_dl.add_argument("target")
     sp_dl.add_argument("dest_dir")
     sp_dl.add_argument("--ack", action="store_true")
+    sp_dl.add_argument("--path", dest="artifact_path", default=None, help="Specific Enterprise artifact path to download")
 
     sp_ab = sub.add_parser("abort", help="Directly abort a running/zombie turn via NkpXw (AbortGeneration).")
     sp_ab.add_argument("target")
@@ -193,6 +198,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("accounts", help="Discover stable account identities in the existing browser tabs.")
     sp_iq = sub.add_parser("identity-quota", help="Read quota diagnostics per stable account identity.")
     sp_iq.add_argument("account_keys", nargs="*", help="Stable account keys; omit to query all discovered accounts")
+    sp_cap = sub.add_parser("capabilities", help="Report redacted verified models, quotas, capabilities, and Enterprise connectors.")
+    sp_cap.add_argument("account_keys", nargs="*", help="Stable account keys; omit to query all discovered accounts")
     sub.add_parser("pending-creations", help="List ambiguous account-bound submissions that require reconciliation.")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agent cooperative via --project <projName>).")
@@ -289,9 +296,15 @@ def main(argv: list[str] | None = None) -> int:
         row = identity_result(resolve_target(args.target))
         print(json.dumps(row, indent=2))
         return 0 if not row.get("err") else 1
+    if args.cmd == "artifacts":
+        from ..account_tasks import identity_list_artifacts
+        out = identity_list_artifacts(resolve_target(args.target), folder=args.folder)
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
     if args.cmd == "download":
-        print(json.dumps(backend_download(resolve_target(args.target), args.dest_dir, ack=args.ack), indent=2))
-        return 0
+        dl = backend_download(resolve_target(args.target), args.dest_dir, ack=args.ack, artifact_path=args.artifact_path)
+        print(json.dumps(dl, indent=2))
+        return 0 if dl.get("ok") else 1
     if args.cmd == "abort":
         print(json.dumps(backend_abort(resolve_target(args.target), resp_id=args.resp_id, verify=not args.no_verify), indent=2))
         return 0
@@ -482,6 +495,11 @@ def main(argv: list[str] | None = None) -> int:
         from ..account_quota import identity_quotas
 
         print(json.dumps(identity_quotas(args.account_keys), indent=2))
+        return 0
+    if args.cmd == "capabilities":
+        from ..account_quota import identity_capabilities
+
+        print(json.dumps(identity_capabilities(args.account_keys), indent=2))
         return 0
     if args.cmd == "pending-creations":
         from ..account_dispatch import list_pending_creations

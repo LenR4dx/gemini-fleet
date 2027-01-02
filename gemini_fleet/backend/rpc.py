@@ -160,12 +160,12 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
     return all_results
 
 
-def backend_download(target: dict[str, Any], dest_dir: str, ack: bool = False) -> dict[str, Any]:
+def backend_download(target: dict[str, Any], dest_dir: str, ack: bool = False, *, artifact_path: str | None = None) -> dict[str, Any]:
     """Fetch a worker's latest deliverable archive directly with ``&authuser=<K>`` (zero popups)."""
     from ..identities import IDENTITIES_FILE
     if IDENTITIES_FILE.exists():
         from ..account_tasks import identity_download
-        return identity_download(target, dest_dir, ack=ack)
+        return identity_download(target, dest_dir, ack=ack, artifact_path=artifact_path)
     scan = backend_scan([target], spacing_ms=50)
     if not scan or not scan[0].get("dlUrls"):
         return {"ok": False, "error": "no_download_url", "scan": scan[0] if scan else None}

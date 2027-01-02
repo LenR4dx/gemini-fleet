@@ -30,12 +30,17 @@ _SECRET_VALUE_RE = re.compile(
     r"AIza[0-9A-Za-z_\-]{10,}|SAPISID(?:1P|3P)?HASH\s+\S+",
     re.I,
 )
+_PROJECT_NUM_RE = re.compile(r"projects/\d+/")
 _METHODS = {
     "detect",
     "quotaReport",
     "listModels",
     "listTasks",
     "getTask",
+    "streamTask",
+    "listArtifacts",
+    "downloadArtifact",
+    "listConnectors",
     "createTask",
     "cancelTask",
     "resumeTask",
@@ -68,7 +73,7 @@ def _scrub(value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub(item) for item in value]
     if isinstance(value, str):
-        return _SECRET_VALUE_RE.sub("[redacted]", value)
+        return _PROJECT_NUM_RE.sub("projects/[redacted]/", _SECRET_VALUE_RE.sub("[redacted]", value))
     return value
 
 

@@ -568,5 +568,171 @@ class EnterpriseClientTests(unittest.TestCase):
         self.assertEqual(waiting[0]["kind"], "DONE_APPROVAL")
 
 
+class EnterpriseStreamingAndArtifactsTests(unittest.TestCase):
+    def test_extract_stream_objects_handles_split_chunks_and_escapes(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", r"""
+  const raw = JSON.stringify([
+    {events: [{seqNum: '1', stateChanged: {state: 'WORKING'}}]},
+    {events: [{seqNum: '2', step: {content: {role: 'model', content: [{text: 'a } " b \\ c'}]}}}]},
+  ]);
+  const parts = [];
+  let buf = '';
+  for (let i = 0; i < raw.length; i += 7) {
+    buf += raw.slice(i, i + 7);
+    const res = api.extractStreamObjects(buf);
+    parts.push(...res.objects);
+    buf = res.rest;
+    if (res.ended) return {count: parts.length, text: parts[1].events[0].step.content.content[0].text, ended: true};
+  }
+  return {count: parts.length, ended: false};
+""")
+        self.assertTrue(out["ended"])
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["text"], 'a } " b \\ c')
+
+    def test_stream_task_excludes_filler_and_returns_lossless_long_text(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", r"""
+  window.WIZ_global_data = {mUhl2b: 'AIzaSyntheticTestKey1234567890123'};
+  const longText = 'START_MARKER ' + 'X'.repeat(62000) + ' MID_MARKER ' + 'Y'.repeat(500) + ' END_MARKER';
+  const frames = [
+    JSON.stringify({events: [{seqNum: '1', stateChanged: {state: 'WORKING'}}]}),
+    JSON.stringify({events: [{seqNum: '2', step: {content: {role: 'user', content: [{text: 'prompt'}]}}}]}),
+    JSON.stringify({events: [{seqNum: '3', step: {content: {role: 'model', contentStatus: 'ESCALATION_FILLER', content: [{text: 'Checking...'}]}}}]}),
+    JSON.stringify({events: [{seqNum: '4', step: {content: {role: 'model', content: [{text: longText.slice(0, 30000)}]}}, stepUsage: {promptTokenCount: '10'}}]}),
+    JSON.stringify({events: [{seqNum: '5', step: {content: {role: 'model', content: [{text: longText.slice(30000)}]}}, stepUsage: {promptTokenCount: '100', candidatesTokenCount: '200', totalTokenCount: '300'}}]}),
+    JSON.stringify({events: [{seqNum: '6', stateChanged: {state: 'IDLE'}}]}),
+  ];
+  const full = '[' + frames.join(',\r\n') + ']';
+  const enc = new TextEncoder().encode(full);
+  let pos = 0;
+  global.fetch = async () => ({
+    ok: true, status: 200, type: 'basic',
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (pos >= enc.length) return {done: true, value: undefined};
+            const slice = enc.slice(pos, pos + 4096);
+            pos += slice.length;
+            return {done: false, value: slice};
+          },
+          async cancel() {},
+        };
+      },
+    },
+  });
+  return await api.streamTask({taskId: '123', agentId: 'ag-1', idleMs: 250, maxWaitMs: 3000});
+""")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["completeness"], "COMPLETE")
+        self.assertEqual(out["lastState"], "IDLE")
+        self.assertNotIn("Checking...", out["text"])
+        self.assertIn("START_MARKER", out["text"])
+        self.assertIn("MID_MARKER", out["text"])
+        self.assertIn("END_MARKER", out["text"])
+        self.assertGreater(out["textLen"], 62500)
+        self.assertEqual(out["tokenUsage"]["totalTokenCount"], 300)
+
+    def test_stream_task_marks_partial_on_truncation(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", r"""
+  window.WIZ_global_data = {mUhl2b: 'AIzaSyntheticTestKey1234567890123'};
+  const big = JSON.stringify({events: [{seqNum: '1', step: {content: {role: 'model', content: [{text: 'A'.repeat(70000)}]}}} ]});
+  const enc = new TextEncoder().encode('[' + big);
+  let sent = false;
+  global.fetch = async () => ({
+    ok: true, status: 200, type: 'basic',
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (sent) return new Promise(() => {});
+            sent = true;
+            return {done: false, value: enc};
+          },
+          async cancel() {},
+        };
+      },
+    },
+  });
+  return await api.streamTask({taskId: '123', agentId: 'ag-1', maxBytes: 65536, idleMs: 200, maxWaitMs: 1000});
+""")
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["truncated"])
+        self.assertEqual(out["completeness"], "PARTIAL")
+
+    def test_artifacts_reject_traversal_and_spoofed_aiplatform_host(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", r"""
+  window.WIZ_global_data = {
+    mUhl2b: 'AIzaSyntheticTestKey1234567890123',
+    GuDyCc: JSON.stringify({fpaHost: 'https://discoveryengine.clients6.google.com', aiplatformHost: 'https://attacker.example'}),
+  };
+  const urls = [];
+  const dlHeaders = [];
+  global.fetch = async (url, opts) => {
+    urls.push(String(url));
+    if (String(url).includes('lookupAppConfig')) {
+      return {ok: true, status: 200, type: 'basic', json: async () => ({engine: 'projects/12345/locations/global/collections/default_collection/engines/e'})};
+    }
+    if (String(url).includes('/artifacts')) {
+      return {ok: true, status: 200, type: 'basic', json: async () => ({workspaceArtifacts: [
+        {taskArtifactFile: {path: '/workspace/deliverables', type: 'DIRECTORY'}},
+        {taskArtifactFile: {path: '/workspace/deliverables/out.txt', type: 'FILE', sizeBytes: '5'}},
+        {taskArtifactFile: {path: '/workspace/deliverables/run.sh', type: 'FILE', sizeBytes: '9'}},
+      ]})};
+    }
+    dlHeaders.push((opts && opts.headers) || {});
+    if (String(url).includes('run.sh')) {
+      const b64 = Buffer.from('#!/bin/sh').toString('base64');
+      return {ok: true, status: 200, type: 'basic', headers: {get: (k) => k === 'x-goog-safety-encoding' ? 'base64' : (k === 'content-type' ? 'text/x-sh' : '')}, text: async () => b64};
+    }
+    return {ok: true, status: 200, type: 'basic', headers: {get: (k) => k === 'content-type' ? 'text/plain' : ''}, arrayBuffer: async () => new TextEncoder().encode('hello').buffer};
+  };
+  const bad = await api.downloadArtifact({taskId: '123', agentId: 'ag-1', path: '/workspace/../etc/passwd'});
+  const listed = await api.listArtifacts({taskId: '123', agentId: 'ag-1'});
+  const dl = await api.downloadArtifact({taskId: '123', agentId: 'ag-1', path: '/workspace/deliverables/out.txt'});
+  const dlB64 = await api.downloadArtifact({taskId: '123', agentId: 'ag-1', path: '/workspace/deliverables/run.sh'});
+  return {urls, dlHeaders, bad, listed, dl, dlB64};
+""")
+        self.assertEqual(out["bad"]["error"], "invalid_artifact_path")
+        self.assertTrue(out["listed"]["ok"])
+        self.assertEqual([a["path"] for a in out["listed"]["artifacts"]], [
+            "/workspace/deliverables/out.txt",
+            "/workspace/deliverables/run.sh",
+        ])
+        self.assertTrue(out["dl"]["ok"])
+        self.assertEqual(out["dl"]["bytes"], 5)
+        self.assertEqual(out["dl"]["data"], "aGVsbG8=")
+        self.assertTrue(out["dlB64"]["ok"])
+        self.assertEqual(out["dlB64"]["bytes"], 9)
+        self.assertEqual(out["dlB64"]["data"], "IyEvYmluL3No")
+        for h in out["dlHeaders"]:
+            self.assertEqual(h.get("X-Goog-Encode-Response-If-Executable"), "base64")
+        for u in out["urls"]:
+            self.assertNotIn("attacker.example", u)
+        self.assertTrue(any(u.startswith("https://aiplatform.clients6.google.com/v1beta1/") for u in out["urls"]))
+
+    def test_list_connectors_scrubs_project_paths_and_server_uris(self) -> None:
+        out = _node_enterprise("SAPISID=synthetic", r"""
+  window.WIZ_global_data = {mUhl2b: 'AIzaSyntheticTestKey1234567890123'};
+  global.fetch = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({fetchConnectorWidgetsResponse: {connectorWidgets: [
+      {displayName: 'Google Drive', connectorConfigId: 'google_drive', authorizationState: 'AUTHORIZATION_STATE_NOT_REQUIRED',
+       notRequiredReason: 'NOT_REQUIRED_REASON_GOOGLE_ACCOUNT', mcpServer: 'projects/99999/locations/global/mcpServers/x',
+       dataConnector: 'projects/99999/locations/global/collections/y/dataConnector'},
+    ]}}),
+  });
+  return await api.listConnectors();
+""")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["count"], 1)
+        c = out["connectors"][0]
+        self.assertEqual(set(c.keys()), {"displayName", "connectorConfigId", "authorizationState", "notRequiredReason"})
+        self.assertNotIn("99999", json.dumps(out))
+
+    def test_scrub_redacts_project_numbers(self) -> None:
+        self.assertEqual(_scrub("projects/99999999/locations/global/tasks/1"), "projects/[redacted]/locations/global/tasks/1")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -176,8 +176,69 @@ def identity_scan(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _persist_enterprise_result(target: dict[str, Any], row: dict[str, Any]) -> None:
+    """Persist retrieved Enterprise response/artifacts/completeness in local state."""
+    from .backend.state import load_state, save_state
+    from .config import state_lock
+    from .surfaces import state_key
+
+    key = state_key(int(target["acct"]), str(target["convId"]), "enterprise")
+    with state_lock():
+        st = load_state()
+        rec = st.setdefault("convs", {}).get(key)
+        if not isinstance(rec, dict) or rec.get("accountKey") != target.get("accountKey"):
+            return
+        text = str(row.get("respFull") or "")
+        if text:
+            rec["respFull"] = text[:50000]
+            rec["respTail"] = text[-500:].replace("\n", " ")
+            rec["respLen"] = len(text)
+        if isinstance(row.get("steps"), list):
+            rec["steps"] = row["steps"][-200:]
+            rec["stepCount"] = len(row["steps"])
+        if isinstance(row.get("artifacts"), list):
+            rec["artifacts"] = row["artifacts"][:100]
+        if row.get("completeness"):
+            rec["completeness"] = str(row["completeness"])
+        if row.get("resultStatus"):
+            rec["resultStatus"] = str(row["resultStatus"])
+        if row.get("resultSource"):
+            rec["resultSource"] = str(row["resultSource"])
+        save_state(st)
+
+
+def identity_list_artifacts(target: dict[str, Any], *, folder: str | None = None) -> dict[str, Any]:
+    """List downloadable artifacts for an identity-bound worker."""
+    base = {"name": target.get("name"), "acct": target.get("acct"), "convId": target.get("convId"), "surface": target.get("surface")}
+    key, task_id, surface = target.get("accountKey"), str(target.get("convId") or ""), target.get("surface")
+    if not key or not task_id or surface not in ("consumer", "enterprise"):
+        return {**base, "ok": False, "error": "account_identity_unbound", "artifacts": []}
+    if surface == "consumer":
+        scan = identity_scan([target])[0]
+        if scan.get("err"):
+            return {**base, "ok": False, "error": str(scan["err"]), "artifacts": []}
+        dl_urls = list(scan.get("dlUrls") or [])
+        zips = list(scan.get("zipNames") or [])
+        artifacts = [{"path": u, "name": zips[i] if i < len(zips) else f"artifact-{i}", "mimeType": "", "sizeBytes": None}
+                     for i, u in enumerate(dl_urls)]
+        return {**base, "ok": True, "artifacts": artifacts, "count": len(artifacts), "truncated": False}
+    source = _JS_PATH.read_text(encoding="utf-8")
+    opts: dict[str, Any] = {"taskId": task_id, "agentId": str(target.get("agentId") or "")}
+    if folder is not None:
+        opts["folder"] = folder
+    expression = "(async () => {\n" + source + "\nreturn await ZF_ENTERPRISE.listArtifacts(" + json.dumps(opts) + ");\n})()"
+    try:
+        raw = scoped_eval(str(key), expression, timeout=45)
+    except RuntimeError as exc:
+        return {**base, "ok": False, "error": str(exc), "artifacts": []}
+    if not isinstance(raw, dict):
+        return {**base, "ok": False, "error": "invalid_artifacts_response", "artifacts": []}
+    clean = _scrub(raw)
+    return {**base, **clean}
+
+
 def identity_result(target: dict[str, Any]) -> dict[str, Any]:
-    """Fetch the full Consumer response or the Enterprise rendered response on demand."""
+    """Fetch the full Consumer response or the Enterprise streamed/rendered response on demand."""
     from . import identities
     from .config import BROWSER_SESSION, REPO_ROOT, read_json
     from .surfaces import ENTERPRISE_ORIGINS
@@ -186,12 +247,61 @@ def identity_result(target: dict[str, Any]) -> dict[str, Any]:
     if target.get("surface") != "enterprise" or row.get("err"):
         return row
     if row.get("candState") == [1]:
-        return {**row, "resultStatus": "WORKING"}
+        return {**row, "resultStatus": "WORKING", "completeness": "WORKING"}
     key, task_id = target.get("accountKey"), str(target.get("convId") or "")
+    agent_id = str(row.get("agentId") or target.get("agentId") or "")
     registry = read_json(identities.IDENTITIES_FILE, None)
     if (not isinstance(registry, dict) or not isinstance(registry.get("accounts"), dict)
             or not isinstance(registry["accounts"].get(key), dict) or not task_id.isdigit()):
         return {**row, "err": "identity_registry_unavailable"}
+
+    # Primary path: lossless widgetStreamTask + artifacts listing.
+    try:
+        source = _JS_PATH.read_text(encoding="utf-8")
+        stream_opts = json.dumps({"taskId": task_id, "agentId": agent_id, "nextStepSeqNum": "0", "idleMs": 1500, "maxWaitMs": 15000})
+        art_opts = json.dumps({"taskId": task_id, "agentId": agent_id})
+        expr = (
+            "(async () => {\n" + source + "\n"
+            "const stream = await ZF_ENTERPRISE.streamTask(" + stream_opts + ");\n"
+            "let artifacts = null;\n"
+            "try { artifacts = await ZF_ENTERPRISE.listArtifacts(" + art_opts + "); } catch (_) { artifacts = {ok:false,artifacts:[]}; }\n"
+            "return {stream, artifacts};\n})()"
+        )
+        combined = scoped_eval(str(key), expr, timeout=45)
+    except RuntimeError:
+        combined = None
+
+    if isinstance(combined, dict) and isinstance(combined.get("stream"), dict):
+        stream = _scrub(combined["stream"])
+        art_res = _scrub(combined.get("artifacts")) if isinstance(combined.get("artifacts"), dict) else {}
+        artifacts = list(art_res.get("artifacts") or []) if art_res.get("ok") else []
+        text = stream.get("text") if isinstance(stream.get("text"), str) else ""
+        ent_state = str(row.get("state") or "").upper()
+        terminal_ok = ent_state in ("IDLE", "COMPLETED", "FAILED", "CANCELLED", "REQUIRES_ACTION", "SUSPENDED")
+        if stream.get("ok") and (text or ent_state in ("FAILED", "CANCELLED", "REQUIRES_ACTION")):
+            comp = str(stream.get("completeness") or "UNKNOWN")
+            if comp == "COMPLETE" and not terminal_ok:
+                comp = "PARTIAL"
+            status_val = ent_state if ent_state in ("FAILED", "CANCELLED", "REQUIRES_ACTION") else comp
+            out = {
+                **row,
+                "respFull": text,
+                "respTail": text[-500:].replace("\n", " "),
+                "respLen": len(text),
+                "steps": list(stream.get("steps") or []),
+                "stepCount": int(stream.get("stepCount") or 0),
+                "toolCalls": list(stream.get("toolCalls") or []),
+                "tokenUsage": stream.get("tokenUsage"),
+                "artifacts": artifacts,
+                "artifactsError": None if art_res.get("ok") else art_res.get("error"),
+                "resultStatus": status_val,
+                "resultSource": "widgetStreamTask",
+                "completeness": comp,
+            }
+            _persist_enterprise_result(target, out)
+            return out
+
+    # Fallback path: rendered background task tab (completeness remains UNKNOWN).
     try:
         loc = scoped_eval(str(key), r'''({origin:location.origin, cid:(location.pathname.match(/\/cid\/([0-9a-f-]+)/i)||[])[1], index:fleetAccountIndex})''', timeout=30)
         if (not isinstance(loc, dict) or loc.get("origin") not in ENTERPRISE_ORIGINS
@@ -209,9 +319,11 @@ def identity_result(target: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(result, dict) or not result.get("ok") or not isinstance(result.get("text"), str):
         return {**row, "err": "enterprise_result_unavailable"}
     text = result["text"]
-    return {**row, "respFull": text, "respTail": text[-500:].replace("\n", " "), "respLen": len(text),
-            "resultStatus": "AVAILABLE_UNVERIFIED", "resultSource": "enterprise_rendered_task",
-            "completeness": "UNKNOWN"}
+    out = {**row, "respFull": text, "respTail": text[-500:].replace("\n", " "), "respLen": len(text),
+           "resultStatus": "AVAILABLE_UNVERIFIED", "resultSource": "enterprise_rendered_task",
+           "completeness": "UNKNOWN"}
+    _persist_enterprise_result(target, out)
+    return out
 
 
 def identity_abort(target: dict[str, Any], resp_id: str | None = None, *, verify: bool = True) -> dict[str, Any]:
@@ -262,11 +374,60 @@ def identity_abort(target: dict[str, Any], resp_id: str | None = None, *, verify
     return result
 
 
-def identity_download(target: dict[str, Any], dest_dir: str, *, ack: bool = False) -> dict[str, Any]:
+def identity_download(target: dict[str, Any], dest_dir: str, *, ack: bool = False,
+                      artifact_path: str | None = None) -> dict[str, Any]:
     """Download an artifact only from Google's expected host on the task's bound account."""
     key = target.get("accountKey")
-    if not key or target.get("surface") != "consumer":
+    surface = target.get("surface")
+    if not key or surface not in ("consumer", "enterprise"):
         return {"ok": False, "error": "identity_bound_download_unavailable"}
+    if surface == "enterprise":
+        listed = identity_list_artifacts(target)
+        if not listed.get("ok"):
+            return {"ok": False, "error": str(listed.get("error") or "list_artifacts_failed"), "artifacts": []}
+        artifacts = list(listed.get("artifacts") or [])
+        chosen_path = artifact_path
+        if not chosen_path:
+            if not artifacts:
+                return {"ok": False, "error": "no_artifacts", "artifacts": []}
+            deliverables = [a for a in artifacts if str(a.get("path") or "").startswith("/workspace/deliverables")]
+            pool = deliverables or artifacts
+            if len(pool) > 1:
+                pool_sorted = sorted(pool, key=lambda a: str(a.get("updateTime") or ""), reverse=True)
+                chosen_path = str(pool_sorted[0].get("path") or "")
+            else:
+                chosen_path = str(pool[0].get("path") or "")
+        if not chosen_path or ".." in chosen_path.split("/") or "\\" in chosen_path or any(ord(c) < 32 for c in chosen_path):
+            return {"ok": False, "error": "invalid_artifact_path", "artifacts": artifacts}
+        source = _JS_PATH.read_text(encoding="utf-8")
+        opts = json.dumps({"taskId": str(target["convId"]), "agentId": str(target.get("agentId") or ""), "path": chosen_path})
+        expr = "(async () => {\n" + source + "\nreturn await ZF_ENTERPRISE.downloadArtifact(" + opts + ");\n})()"
+        try:
+            dl = scoped_eval(str(key), expr, timeout=110)
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc), "artifacts": artifacts}
+        if not isinstance(dl, dict) or not dl.get("ok"):
+            return {"ok": False, "error": str((dl or {}).get("error") or "artifact_download_failed"), "artifacts": artifacts}
+        try:
+            payload = base64.b64decode(dl["data"], validate=True)
+            if len(payload) != dl.get("bytes"):
+                raise ValueError("length mismatch")
+            filename = os.path.basename(str(dl.get("filename") or chosen_path.split("/")[-1]))
+            if filename in ("", ".", "..") or any(ord(c) < 32 for c in filename):
+                raise ValueError("invalid filename")
+            os.makedirs(dest_dir, exist_ok=True)
+            dest = os.path.join(dest_dir, filename)
+            with open(dest, "xb") as out:
+                out.write(payload)
+        except (KeyError, ValueError, OSError) as exc:
+            return {"ok": False, "error": "artifact_write_failed", "detail": type(exc).__name__, "artifacts": artifacts}
+        from .backend.state import record_conv_action
+        event = record_conv_action(int(target["acct"]), str(target["convId"]), "downloaded",
+                                   f"Downloaded Enterprise artifact {filename} ({len(payload)} bytes)", actor="cli",
+                                   name=str(target.get("name") or ""), project=target.get("project"),
+                                   meta={"file": filename, "bytes": len(payload), "artifactPath": chosen_path}, broadcast=False)
+        return {"ok": True, "name": target.get("name"), "acct": target.get("acct"), "surface": "enterprise",
+                "artifactPath": chosen_path, "dest": dest, "bytes": len(payload), "artifacts": artifacts, "historyEvent": event}
     scan = identity_scan([target])[0]
     if scan.get("err") or not scan.get("dlUrls"):
         return {"ok": False, "error": "no_download_url"}
