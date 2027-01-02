@@ -61,6 +61,10 @@ PI_API_KEYS_DIR = pathlib.Path(
 COLAB_PROFILES_DIR = pathlib.Path(
     os.environ.get("COLAB_PROFILES_DIR") or (HOME / ".colab" / "profiles")
 ).expanduser()
+GOOGLE_WORKSPACE_PLUGIN_DIR = pathlib.Path(
+    os.environ.get("GOOGLE_WORKSPACE_PLUGIN_DIR")
+    or (HOME / ".gemini" / "config" / "plugins" / "google-workspace")
+).expanduser()
 
 ROSTER_FILE = STATE_DIR / "gemini_bus_roster.json"
 SESSIONS_FILE = STATE_DIR / "gemini_backend_sessions.json"
@@ -250,6 +254,10 @@ def pi_bin() -> str:
 
 def colab_bin() -> str:
     return find_bin("colab", [HOME / ".local" / "bin" / "colab"]) or "colab"
+
+
+def node_bin() -> str:
+    return find_bin("node", [HOME / ".local" / "bin" / "node"]) or "node"
 
 
 def pid_alive(pid: int | None) -> bool:

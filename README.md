@@ -90,4 +90,4 @@ python3 panel/build.py --check
 python3 -m compileall -q gemini_fleet tests
 ```
 
-See `docs/capabilities.md` for the evidence-backed capability matrix, `docs/validation.md` for live validation records, and `docs/enterprise.md` for Enterprise protocol details and WSL connection notes.
+See `docs/capabilities.md` for the evidence-backed capability matrix, `docs/validation.md` for live validation records, `docs/enterprise.md` for Enterprise protocol details and WSL connection notes, and `docs/drive-bridge.md` for the optional centralized Google Drive bridge (`fleet_resources.py drive`).

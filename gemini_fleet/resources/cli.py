@@ -118,6 +118,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--force", action="store_true")
     p_cb.add_argument("--push-panel", action="store_true")
     p_cb.add_argument("--resolve-emails", action="store_true")
+
+    p_dr = sub.add_parser("drive", help="Optional centralized Google Drive bridge via google-workspace plugin")
+    dr_sub = p_dr.add_subparsers(dest="drive_action", required=True)
+
+    p_dr_st = dr_sub.add_parser("status", help="Check plugin availability and local OAuth status")
+    p_dr_st.add_argument("--plugin-dir", default=None)
+
+    p_dr_info = dr_sub.add_parser("info", help="Get Drive file or folder metadata")
+    p_dr_info.add_argument("file_id")
+    p_dr_info.add_argument("--plugin-dir", default=None)
+
+    p_dr_dl = dr_sub.add_parser("download", help="Download a binary Drive file to an absolute directory")
+    p_dr_dl.add_argument("file_id")
+    p_dr_dl.add_argument("dest_dir")
+    p_dr_dl.add_argument("--plugin-dir", default=None)
+
+    p_dr_up = dr_sub.add_parser("upload", help="Upload absolute local file(s) with SHA-256 readback verification")
+    p_dr_up.add_argument("folder_id")
+    p_dr_up.add_argument("files", nargs="+")
+    p_dr_up.add_argument("--name", default=None, help="Optional Drive filename (single file only)")
+    p_dr_up.add_argument("--confirm", action="store_true", help="Required confirmation for Drive writes")
+    p_dr_up.add_argument("--plugin-dir", default=None)
+
+    p_dr_perms = dr_sub.add_parser("permissions", help="List permissions on a Drive file or folder")
+    p_dr_perms.add_argument("file_id")
+    p_dr_perms.add_argument("--show-emails", action="store_true", help="Include unmasked email addresses")
+    p_dr_perms.add_argument("--plugin-dir", default=None)
+
+    p_dr_sh = dr_sub.add_parser("share", help="Grant or update a user permission on a Drive file or folder")
+    p_dr_sh.add_argument("file_id")
+    p_dr_sh.add_argument("--email", required=True)
+    p_dr_sh.add_argument("--role", choices=("reader", "commenter", "writer"), required=True)
+    p_dr_sh.add_argument("--notify", action="store_true", help="Send Google notification email")
+    p_dr_sh.add_argument("--confirm", action="store_true", help="Required confirmation for permission writes")
+    p_dr_sh.add_argument("--plugin-dir", default=None)
+
+    p_dr_unsh = dr_sub.add_parser("unshare", help="Remove a non-owner user permission from a Drive file or folder")
+    p_dr_unsh.add_argument("file_id")
+    p_dr_unsh.add_argument("--email", default=None)
+    p_dr_unsh.add_argument("--permission-id", default=None)
+    p_dr_unsh.add_argument("--confirm", action="store_true", help="Required confirmation for permission removals")
+    p_dr_unsh.add_argument("--plugin-dir", default=None)
     return ap
 
 
@@ -198,4 +240,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dispatch(args)
     if args.subcmd == "colab":
         return cmd_colab(args)
+    if args.subcmd == "drive":
+        from ..drive_bridge import cmd_drive
+
+        return cmd_drive(args)
     return 2

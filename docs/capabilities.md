@@ -30,4 +30,5 @@ Categories distinguish:
 
 - Never infer subscription tier or available models from `TIER1` alone; both Consumer accounts report `TIER1` and `ChatLayoutSurfaceBootstrapQuery` exposes the actual enabled models and feature gates.
 - External connectors (Drive, Docs, Sheets, GitHub, GitLab) require explicit user authorization before any test reads or modifies real user resources.
+- For centralized file exchange outside browser connectors, see `docs/drive-bridge.md` for the optional `fleet_resources.py drive` bridge backed by the external `google-workspace` plugin (`status`, `info`, `download`, `upload` with SHA-256 readback, `permissions`, `share`, `unshare`).
 - Consumer live approval card payload shape has not yet been captured against a real prompt triggering a confirmation card; synthetic tests cover card fingerprinting, change refusal, and ambiguous-submission locking.
