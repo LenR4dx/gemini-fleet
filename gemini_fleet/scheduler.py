@@ -10,6 +10,14 @@ from .config import STATE_DIR, atomic_write_json, read_json, state_lock
 
 ACCOUNT_COOLDOWNS_FILE = STATE_DIR / "account_cooldowns.json"
 ACCOUNT_LIMITS_FILE = STATE_DIR / "account_limits.json"
+SCHEDULER_POLICY_FILE = STATE_DIR / "scheduler_policy.json"
+
+DEFAULT_SCHEDULER_POLICY: dict[str, Any] = {
+    "enterpriseAutoDispatch": False,
+    "disabledWebSlots": [],
+    "reserveWeeklyPct": 0.0,
+    "reserveFiveHourPct": 0.0,
+}
 
 DEFAULT_CONCURRENCY_BY_SURFACE: dict[str, int] = {
     "enterprise": 2,
@@ -63,6 +71,48 @@ def parse_retry_after(value: Any, *, default_secs: float = 180.0, max_secs: floa
     if secs <= 0:
         return float(default_secs)
     return min(float(max_secs), secs)
+
+
+def load_scheduler_policy() -> dict[str, Any]:
+    """Load scheduler policy controlling opt-in Enterprise auto-dispatch and quota reserve floors."""
+    raw = read_json(SCHEDULER_POLICY_FILE, None)
+    policy = dict(DEFAULT_SCHEDULER_POLICY)
+    policy["disabledWebSlots"] = []
+    if not isinstance(raw, dict):
+        return policy
+    if isinstance(raw.get("enterpriseAutoDispatch"), bool):
+        policy["enterpriseAutoDispatch"] = raw["enterpriseAutoDispatch"]
+    if isinstance(raw.get("disabledWebSlots"), list):
+        slots = sorted({int(x) for x in raw["disabledWebSlots"] if type(x) is int and x >= 0})
+        policy["disabledWebSlots"] = slots
+    for field in ("reserveWeeklyPct", "reserveFiveHourPct"):
+        val = raw.get(field)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 <= float(val) <= 100.0:
+            policy[field] = round(float(val), 2)
+    return policy
+
+
+def save_scheduler_policy(updates: dict[str, Any]) -> dict[str, Any]:
+    """Persist validated scheduler policy changes under the state lock."""
+    with state_lock():
+        policy = load_scheduler_policy()
+        if "enterpriseAutoDispatch" in updates:
+            if not isinstance(updates["enterpriseAutoDispatch"], bool):
+                raise ValueError("enterpriseAutoDispatch must be a boolean")
+            policy["enterpriseAutoDispatch"] = updates["enterpriseAutoDispatch"]
+        if "disabledWebSlots" in updates:
+            raw_slots = updates["disabledWebSlots"]
+            if not isinstance(raw_slots, list) or not all(type(x) is int and x >= 0 for x in raw_slots):
+                raise ValueError("disabledWebSlots must be a list of non-negative integers")
+            policy["disabledWebSlots"] = sorted(set(raw_slots))
+        for field in ("reserveWeeklyPct", "reserveFiveHourPct"):
+            if field in updates:
+                val = updates[field]
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or not (0.0 <= float(val) <= 95.0):
+                    raise ValueError(f"{field} must be between 0 and 95")
+                policy[field] = round(float(val), 2)
+        atomic_write_json(SCHEDULER_POLICY_FILE, policy)
+        return policy
 
 
 def load_account_limits() -> dict[str, Any]:
@@ -256,11 +306,17 @@ def plan_heterogeneous_dispatch(
     pacer_state: dict[str, Any] | None = None,
     cooldowns: dict[str, Any] | None = None,
     limits: dict[str, Any] | None = None,
+    policy: dict[str, Any] | None = None,
     max_queue_per_profile: int = 1,
 ) -> dict[str, Any]:
     """Plan fair, capability-verified, quota-aware assignments across heterogeneous lanes."""
     active_limits = limits or load_account_limits()
     active_cooldowns = cooldowns if cooldowns is not None else get_active_cooldowns()
+    active_policy = policy if policy is not None else load_scheduler_policy()
+    enterprise_auto = bool(active_policy.get("enterpriseAutoDispatch", False))
+    disabled_web_slots = {int(x) for x in (active_policy.get("disabledWebSlots") or []) if type(x) is int and x >= 0}
+    reserve_weekly = float(active_policy.get("reserveWeeklyPct") or 0.0)
+    reserve_5h = float(active_policy.get("reserveFiveHourPct") or 0.0)
     pacer_by_acct = (pacer_state or {}).get("byAcct") if isinstance(pacer_state, dict) else {}
     if not isinstance(pacer_by_acct, dict):
         pacer_by_acct = {}
@@ -313,6 +369,12 @@ def plan_heterogeneous_dispatch(
                 slot = acct.get("acct") if acct.get("acct") is not None else acct.get("fleetSlot")
                 if slot is not None and int(slot) in exclude_slots:
                     continue
+                if surface == "enterprise" and preferred_lane != "enterprise" and not enterprise_auto:
+                    rejection_reasons.append("enterprise_opt_in_only")
+                    continue
+                if slot is not None and int(slot) in disabled_web_slots and preferred_lane != "enterprise":
+                    rejection_reasons.append("slot_disabled")
+                    continue
                 key = str(acct.get("accountKey") or f"slot:{slot}")
                 if acct.get("ok") is False or acct.get("status") not in (None, "DISCOVERED"):
                     rejection_reasons.append("account_unavailable")
@@ -327,6 +389,21 @@ def plan_heterogeneous_dispatch(
                 if not q_ok:
                     rejection_reasons.append(q_reason)
                     continue
+                if surface == "consumer" and (reserve_weekly > 0.0 or reserve_5h > 0.0):
+                    pools = acct.get("pools")
+                    if isinstance(pools, list):
+                        p5 = next((p for p in pools if isinstance(p, dict) and p.get("poolType") == "GXU_FIVE_HOURLY"), None)
+                        pw = next((p for p in pools if isinstance(p, dict) and p.get("poolType") == "GXU_WEEKLY"), None)
+                        rem5 = (100.0 - float(p5["percentageUsed"]) * 100.0) if isinstance(p5, dict) and p5.get("percentageUsed") is not None else None
+                        remw = (100.0 - float(pw["percentageUsed"]) * 100.0) if isinstance(pw, dict) and pw.get("percentageUsed") is not None else None
+                    else:
+                        rem5 = (100.0 - float(acct["pct5h"])) if acct.get("pct5h") is not None else None
+                        remw = (100.0 - float(acct["pctWeekly"])) if acct.get("pctWeekly") is not None else None
+                    if (reserve_weekly > 0.0 and remw is not None and remw < reserve_weekly) or (
+                        reserve_5h > 0.0 and rem5 is not None and rem5 < reserve_5h
+                    ):
+                        rejection_reasons.append("quota_reserve_floor")
+                        continue
                 limit = _limit_for_web_account({**acct, "acct": slot}, active_limits)
                 used = web_load.get(key, 0)
                 if used >= limit:
@@ -368,6 +445,13 @@ def plan_heterogeneous_dispatch(
                     continue
                 if f"agy:{pname}" in active_cooldowns:
                     rejection_reasons.append("cooldown_active")
+                    continue
+                wk_rem = prof.get("weeklyRemainingPct")
+                h5_rem = prof.get("fiveHourRemainingPct")
+                if (reserve_weekly > 0.0 and wk_rem is not None and float(wk_rem) < reserve_weekly) or (
+                    reserve_5h > 0.0 and h5_rem is not None and float(h5_rem) < reserve_5h
+                ):
+                    rejection_reasons.append("quota_reserve_floor")
                     continue
                 used = agy_load.get(pname, 0)
                 if used >= max(1, int(max_queue_per_profile)):
@@ -422,7 +506,7 @@ def plan_heterogeneous_dispatch(
         if not candidates:
             # Pick the most informative backpressure reason deterministically.
             primary = "no_eligible_account"
-            for r in ("attachments_unsupported", "model_unavailable", "quota_exhausted", "cooldown_active", "concurrency_limit", "account_unavailable"):
+            for r in ("attachments_unsupported", "model_unavailable", "quota_exhausted", "cooldown_active", "concurrency_limit", "enterprise_opt_in_only", "quota_reserve_floor", "slot_disabled", "account_unavailable"):
                 if r in rejection_reasons:
                     primary = r
                     break

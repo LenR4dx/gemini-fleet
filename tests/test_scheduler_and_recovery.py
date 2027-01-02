@@ -20,6 +20,7 @@ class SchedulerTests(unittest.TestCase):
         for obj, attr, value in (
             (scheduler, "ACCOUNT_COOLDOWNS_FILE", root / "cooldowns.json"),
             (scheduler, "ACCOUNT_LIMITS_FILE", root / "limits.json"),
+            (scheduler, "SCHEDULER_POLICY_FILE", root / "policy.json"),
             (config, "STATE_LOCK_FILE", root / "state.lock"),
         ):
             p = mock.patch.object(obj, attr, value)
@@ -122,6 +123,52 @@ class SchedulerTests(unittest.TestCase):
         )
         self.assertEqual(plan["planned"], 2)
         self.assertEqual([a["queued"] for a in plan["assignments"]], [False, True])
+
+    def test_enterprise_web_is_opt_in_only_for_auto_dispatch(self) -> None:
+        web = [
+            {"acct": 0, "accountKey": "e" * 64, "surface": "enterprise", "ok": True, "status": "DISCOVERED",
+             "models": ["Neon"], "modelsVerified": True},
+        ]
+        agy = [
+            {"profile": "gemini1", "signedIn": True, "hasGeminiQuota": True, "cooledDown": False,
+             "weeklyRemainingPct": 90.0, "fiveHourRemainingPct": 70.0, "modelsStatus": "DISCOVERED",
+             "availableModels": [{"id": "gemini-4-neon-high"}]},
+        ]
+        # Default policy: enterpriseAutoDispatch is False -> routes to AGY, never Enterprise Web.
+        auto_plan = scheduler.plan_heterogeneous_dispatch([{"id": "j1", "model": "Neon"}], web_accounts=web, agy_profiles=agy)
+        self.assertEqual(auto_plan["assignments"][0]["service"], "agy")
+
+        only_ent = scheduler.plan_heterogeneous_dispatch([{"id": "j1", "model": "Neon"}], web_accounts=web)
+        self.assertEqual(only_ent["planned"], 0)
+        self.assertEqual(only_ent["unassignedDetails"][0]["reason"], "enterprise_opt_in_only")
+
+        # Explicit preferredLane="enterprise" still works even while auto-dispatch is disabled.
+        explicit = scheduler.plan_heterogeneous_dispatch(
+            [{"id": "j1", "model": "Neon", "preferredLane": "enterprise"}], web_accounts=web, agy_profiles=agy
+        )
+        self.assertEqual(explicit["assignments"][0]["surface"], "enterprise")
+
+        # Opting in via saved policy enables automatic dispatch to Enterprise Web.
+        scheduler.save_scheduler_policy({"enterpriseAutoDispatch": True})
+        opted_in = scheduler.plan_heterogeneous_dispatch([{"id": "j1", "model": "Neon"}], web_accounts=web)
+        self.assertEqual(opted_in["assignments"][0]["surface"], "enterprise")
+
+    def test_reserve_floor_holds_back_low_quota_agy_profiles(self) -> None:
+        agy = [
+            {"profile": "gemini0", "signedIn": True, "hasGeminiQuota": True, "cooledDown": False,
+             "weeklyRemainingPct": 26.7, "fiveHourRemainingPct": 69.3, "modelsStatus": "DISCOVERED",
+             "availableModels": [{"id": "gemini-4-neon-high"}]},
+            {"profile": "gemini1", "signedIn": True, "hasGeminiQuota": True, "cooledDown": False,
+             "weeklyRemainingPct": 90.4, "fiveHourRemainingPct": 68.8, "modelsStatus": "DISCOVERED",
+             "availableModels": [{"id": "gemini-4-neon-high"}]},
+        ]
+        scheduler.save_scheduler_policy({"reserveWeeklyPct": 30.0})
+        plan = scheduler.plan_heterogeneous_dispatch([{"id": "j1", "model": "Neon"}], agy_profiles=agy)
+        self.assertEqual(plan["assignments"][0]["profile"], "gemini1")
+
+        blocked = scheduler.plan_heterogeneous_dispatch([{"id": "j1", "model": "Neon"}], agy_profiles=[agy[0]])
+        self.assertEqual(blocked["planned"], 0)
+        self.assertEqual(blocked["unassignedDetails"][0]["reason"], "quota_reserve_floor")
 
 
 class RecoveryAndCleanupTests(unittest.TestCase):

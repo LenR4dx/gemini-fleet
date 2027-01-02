@@ -24,9 +24,10 @@ Slots are locally bound to salted identities, not permanent Google `authuser` in
 
 ## Plan and delegate
 
-Prefer the heterogeneous scheduler so jobs respect verified models, quotas, active cooldowns, concurrency limits, attachment constraints, and the Consumer launch pacer:
+Prefer the heterogeneous scheduler so jobs respect verified models, quotas, active cooldowns, concurrency limits, reserve floors, attachment constraints, and the Consumer launch pacer. By default `enterpriseAutoDispatch` is `false` (Enterprise Web shares the Workspace quota pool with `agy gemini0` and carries heavier prompt overhead); automatic dispatch prefers AGY and Consumer Web while keeping Enterprise available explicitly via `"preferredLane": "enterprise"` or `fleet_resources.py policy --enterprise-auto enable`:
 
 ```bash
+python3 "$FLEET_DIR/fleet_resources.py" policy
 python3 "$FLEET_DIR/fleet_resources.py" plan --jobs jobs.json
 python3 "$FLEET_DIR/fleet_resources.py" dispatch --jobs jobs.json --project example
 ```

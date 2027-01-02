@@ -29,6 +29,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_lanes.add_argument("service", nargs="?", choices=LANES)
     p_lanes.add_argument("state", nargs="?", choices=("enable", "disable"))
 
+    p_pol = sub.add_parser("policy", help="Show or update heterogeneous scheduler policy")
+    p_pol.add_argument("--enterprise-auto", choices=("enable", "disable"), default=None,
+                       help="Allow or disallow automatic dispatch onto Enterprise Web (default: disable)")
+    p_pol.add_argument("--reserve-weekly", type=float, default=None,
+                       help="Minimum remaining weekly quota %% to leave reserved (0-95)")
+    p_pol.add_argument("--reserve-5h", type=float, default=None,
+                       help="Minimum remaining 5-hour quota %% to leave reserved (0-95)")
+    p_pol.add_argument("--disable-web-slot", type=int, action="append", default=None,
+                       help="Exclude a Web slot from automatic dispatch")
+    p_pol.add_argument("--enable-web-slot", type=int, action="append", default=None,
+                       help="Re-include a Web slot in automatic dispatch")
+
     p_ob = sub.add_parser("onboard", help="First-time resource overview, prerequisite check & guided login walkthrough")
     p_ob.add_argument("--interactive", action="store_true", help="Interactively run each missing login step-by-step")
     p_ob.add_argument("--no-browser", action="store_true", help="Pass --no-browser to interactive OAuth flows")
@@ -116,6 +128,28 @@ def main(argv: list[str] | None = None) -> int:
             print("Specify both a service and enable/disable, or neither to list lanes.", file=sys.stderr)
             return 2
         print(json.dumps(set_lane(args.service, args.state == "enable") if args.service else load_lanes(), indent=2))
+        return 0
+    if args.subcmd == "policy":
+        from ..scheduler import load_scheduler_policy, save_scheduler_policy
+
+        updates = {}
+        if args.enterprise_auto is not None:
+            updates["enterpriseAutoDispatch"] = args.enterprise_auto == "enable"
+        if args.reserve_weekly is not None:
+            updates["reserveWeeklyPct"] = args.reserve_weekly
+        if args.reserve_5h is not None:
+            updates["reserveFiveHourPct"] = args.reserve_5h
+        if args.disable_web_slot or args.enable_web_slot:
+            current = set(load_scheduler_policy().get("disabledWebSlots") or [])
+            current.update(args.disable_web_slot or [])
+            current.difference_update(args.enable_web_slot or [])
+            updates["disabledWebSlots"] = sorted(current)
+        try:
+            out = save_scheduler_policy(updates) if updates else load_scheduler_policy()
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=2))
         return 0
     if args.subcmd == "onboard":
         return cmd_onboard(args)

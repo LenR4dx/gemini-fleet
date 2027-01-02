@@ -32,6 +32,12 @@ python3 panel/build.py --check
 python3 -m compileall -q gemini_fleet tests
 ```
 
+## Enterprise vs `agy gemini0` isolated quota A/B test
+
+- With zero `agy` prompts executed, one Enterprise Web `Neon` task (`ent-ab-65ea1b`, `103,434` total tokens: `100,603` prompt / `61,940` cached / `1,340` output / `1,491` thinking) reduced `agy gemini0` `gemini-5h` from `0.6987333` → `0.6931418` (`-0.56%`) and `gemini-weekly` (delayed sync +2m) from `0.26888165` → `0.26748377` (`-0.14%`).
+- Consumer Web slots `1` and `2` were unchanged across every pool (`0` GXU delta).
+- Because Enterprise Web and `agy gemini0` share the same Workspace quota pool while `agy` uses substantially fewer prompt tokens and gives direct local filesystem/terminal access, `fleet_resources.py` now defaults to `enterpriseAutoDispatch: false` (opt-in via `preferredLane: "enterprise"`, `fleet_resources.py policy --enterprise-auto enable`, or direct `gemini_backend.py` commands).
+
 ## Remaining gaps
 
 - Live Consumer approval card validation (currently covered by synthetic tests only).
